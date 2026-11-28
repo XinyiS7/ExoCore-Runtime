@@ -97,17 +97,32 @@ class AttemptErrorTests(unittest.TestCase):
         )
         self.assertEqual(events[-1], ("error", {"code": "agy_result_error"}))
         self.assertEqual(self.last_events[-1].terminal_status, "failed")
-        self.assertIsNone(self.normalizer.ignored_result_error)
 
-    def test_synthetic_result_error_after_a_new_answer_keeps_the_stale_error_rule(self) -> None:
+    def test_synthetic_result_error_after_a_new_answer_still_fails(self) -> None:
+        # XinyiS7/ExoCore#80: a retried answer does not outvote the result;
+        # since AGY 1.5.13 a recovered retry ends SUCCESS.
         events = self.feed(
             step(47, "agent_response", "ACTIVE", text_delta="partial"),
             self.error_frame,
             step(49, "agent_response", "DONE", text_delta="full answer"),
             result("ERROR"),
         )
-        self.assertEqual(events[-1], ("done", {"finish_reason": "stop"}))
-        self.assertEqual(self.normalizer.ignored_result_error, "blocked")
+        self.assertEqual(events[-1], ("error", {"code": "agy_result_error"}))
+        self.assertEqual(self.last_events[-1].terminal_status, "failed")
+
+    def test_every_non_success_status_with_text_fails(self) -> None:
+        for status in ("CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"):
+            with self.subTest(status=status):
+                normalizer = AgyTurnNormalizer(_CONVERSATION)
+                events = normalizer.consume(
+                    step(5, "agent_response", "DONE", text_delta="answer text")
+                )
+                events += normalizer.consume(result(status))
+                self.assertEqual(
+                    [event.event_type for event in events], ["content_delta", "error"]
+                )
+                self.assertEqual(events[-1].payload, {"code": "agy_result_error"})
+                self.assertEqual(events[-1].terminal_status, "failed")
 
     def test_synthetic_earlier_answer_before_a_tool_does_not_hide_the_failed_attempt(self) -> None:
         events = self.feed(
@@ -137,18 +152,22 @@ class AttemptErrorTests(unittest.TestCase):
         self.assertEqual(events[0], ("content_delta", {"text": "tail"}))
         self.assertEqual(events[-1], ("error", {"code": "agy_result_error"}))
 
-    def test_only_an_answer_error_resets_the_answer(self) -> None:
+    def test_attempt_error_frames_never_decide_the_turn(self) -> None:
+        # XinyiS7/ExoCore#80: step errors are only noted; the result decides.
         for frame in (
             step(48, "agent_thought", "ERROR"),
             step(48, "agent_thoughts", "ERROR"),
             step(48, "tool", "ERROR", tool_name="view_file"),
             step(48, "agent_response", "CANCELLED"),
         ):
-            with self.subTest(frame=frame["step_update"]["step_type"]):
-                normalizer = AgyTurnNormalizer(_CONVERSATION)
-                normalizer.consume(step(47, "agent_response", "DONE", text_delta="answer"))
-                normalizer.consume(frame)
-                self.assertEqual(normalizer.consume(result("ERROR"))[-1].event_type, "done")
+            for status, terminal in (("SUCCESS", "done"), ("ERROR", "error")):
+                with self.subTest(frame=frame["step_update"]["step_type"], status=status):
+                    normalizer = AgyTurnNormalizer(_CONVERSATION)
+                    normalizer.consume(step(47, "agent_response", "DONE", text_delta="answer"))
+                    normalizer.consume(frame)
+                    self.assertEqual(
+                        normalizer.consume(result(status))[-1].event_type, terminal
+                    )
 
     def test_failed_attempt_note_counts_streamed_answer_without_quoting_it(self) -> None:
         with self.assertLogs(_NDJSON_LOGGER, "WARNING") as logs:

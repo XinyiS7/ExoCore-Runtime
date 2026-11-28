@@ -118,9 +118,34 @@ ANSWER_ERROR_SCENARIOS = {
     "answer_error_exhausted_synthetic",
     "answer_error_eof_synthetic",
 }
-NO_ANSWER_SCENARIOS = {"result_error_no_text", "answer_error_exhausted_synthetic"}
+NO_ANSWER_SCENARIOS = {
+    "result_error_no_text",
+    "answer_error_exhausted_synthetic",
+    "quota_stderr_result_error",
+}
 RESULT_ERROR_SCENARIOS = NO_ANSWER_SCENARIOS | {"result_error"}
 INIT_STDERR_SCENARIOS = WITHDRAWAL_SCENARIOS | {"init_stderr_model_listed"}
+
+
+# Turn stderr scenarios hand ordering to the test: stdout and stderr are two
+# pipes, so a line written to one is not ordered against the other. After the
+# stderr write the fixture waits for the test's release file, which the test
+# creates only once the Runtime has recorded that stderr line.
+STDERR_HANDSHAKE_SCENARIOS = {
+    "stderr_then_answer",
+    "quota_stderr_result_error",
+    "stderr_then_eof",
+    "stderr_flood",
+}
+OVERSIZE_LINE = "x" * (8 * 1024 + 1)
+
+
+def wait_for_release(variable="FAKE_AGY_RELEASE"):
+    release_path = Path(os.environ[variable])
+    deadline = time.monotonic() + 10
+    while not release_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    release_path.unlink(missing_ok=True)
 
 
 def withdrawn_marker() -> Path:
@@ -161,13 +186,21 @@ def main():
         if scenario == "version_1_5_9":
             print("1.5.9")
             return 0
+        if scenario == "version_1_5_12":
+            print("1.5.12")
+            return 0
+        if scenario == "version_1_5_19":
+            # The production CLI line at XinyiS7/ExoCore#80 CP1.
+            print("1.5.19")
+            return 0
         if scenario == "bad_version":
             # Stamps the first version outside the accepted envelope. The gate
             # is an exclusive minor bound, so this must stay one minor above
             # the newest accepted line (1.5.x -> 1.6.0).
             print("1.6.0")
             return 0
-        print("1.1.20")
+        # The envelope floor: the first line whose retried turn ends SUCCESS.
+        print("1.5.13")
         return 0
     if "models" in sys.argv:
         evidence("models", argv=sys.argv[1:], cwd=os.getcwd())
@@ -377,6 +410,46 @@ def main():
             return 11
         if scenario == "stderr":
             print("fixture stderr warning", file=sys.stderr, flush=True)
+        if scenario in STDERR_HANDSHAKE_SCENARIOS and turn_number == 1:
+            if scenario == "quota_stderr_result_error":
+                emit({"event": "step_update", "step_update": {
+                    "conversation_id": conversation_id, "step_index": turn_number * 10 + 1,
+                    "step_type": "error_message", "state": "DONE",
+                    "error": {"status": "RESOURCE_EXHAUSTED", "code": 429},
+                }})
+                print(
+                    "Individual quota reached. Resets in 21h14m24s.",
+                    file=sys.stderr, flush=True,
+                )
+            elif scenario == "stderr_flood":
+                for index in range(25):
+                    print(f"fixture stderr line {index}", file=sys.stderr)
+                sys.stderr.flush()
+            else:
+                print("fixture stderr warning", file=sys.stderr, flush=True)
+            wait_for_release()
+            if scenario == "stderr_then_eof":
+                return 11
+        if scenario == "oversize_stdout":
+            print(OVERSIZE_LINE, flush=True)
+            time.sleep(60)
+            return 0
+        if scenario == "oversize_stderr":
+            print(OVERSIZE_LINE, file=sys.stderr, flush=True)
+            time.sleep(60)
+            return 0
+        if scenario == "large_tool_frame":
+            # One ~200 KiB tool DONE frame: above asyncio's 64 KiB default
+            # reader limit, far below the Runtime's frame limit.
+            for state, info in (
+                ("ACTIVE", {"path": "fixture-path"}),
+                ("DONE", {"output": "o" * (200 * 1024)}),
+            ):
+                emit({"event": "step_update", "step_update": {
+                    "conversation_id": conversation_id, "step_index": turn_number * 10 + 3,
+                    "step_type": "tool", "state": state, "tool_name": "view_file",
+                    "tool_info": info,
+                }})
         emit(
             {
                 "event": "step_update",
@@ -681,7 +754,14 @@ def main():
             },
         }
         emit(result)
-        if scenario == "duplicate_result":
+        if scenario == "stderr_in_settle":
+            # Released by the test once the Runtime has entered its settle window.
+            wait_for_release()
+            print("fixture settle stderr", file=sys.stderr, flush=True)
+        elif scenario == "stderr_after_result":
+            wait_for_release("FAKE_AGY_RELEASE_TAIL")
+            print("fixture between-turn stderr", file=sys.stderr, flush=True)
+        elif scenario == "duplicate_result":
             emit(result)
         elif scenario in {"event_after_result", "delayed_event_after_result"}:
             if scenario == "delayed_event_after_result":

@@ -1,5 +1,7 @@
 # AGY 1.4 Minimal Compatibility — Frozen Acceptance Spec
 
+> 历史门禁；版本信封已被 XinyiS7/ExoCore#80 CP1 supersede（`>=1.5.13,<1.6`）。
+
 > Issue: XinyiS7/ExoCore#64
 > Acceptance owner: Solaire
 > Frozen: 2026-10-16

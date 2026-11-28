@@ -1,9 +1,11 @@
+import contextlib
 import os
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from uuid import uuid4
 
 from exocore_runtime.contracts import (
@@ -13,6 +15,7 @@ from exocore_runtime.contracts import (
 )
 from exocore_runtime.errors import ProviderAdapterError
 from exocore_runtime.providers.antigravity.adapter import AntigravityAdapter
+from exocore_runtime.providers.antigravity.diagnostics import FailureDiagnostics
 from exocore_runtime.providers.antigravity.process import AgyProcessConfig, AgyProcessSupervisor
 from exocore_runtime.service import RuntimeService
 from exocore_runtime.state_store import RuntimeStateStore
@@ -53,7 +56,7 @@ class V2AntigravityRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 pass
         self.temp.cleanup()
 
-    def build_service(self, scenario="normal"):
+    def build_service(self, scenario="normal", **config_overrides):
         fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fake_agy.py"
         config = AgyProcessConfig(
             command_prefix=(sys.executable, str(fixture)),
@@ -61,10 +64,12 @@ class V2AntigravityRuntimeTests(unittest.IsolatedAsyncioTestCase):
             idle_timeout_seconds=0.5,
             hard_timeout_seconds=3,
             close_timeout_seconds=0.5,
-            result_settle_seconds=0.02,
+            result_settle_seconds=config_overrides.pop("result_settle_seconds", 0.02),
             require_official_executable=False,
+            **config_overrides,
             environment_overrides={
                 "FAKE_AGY_SCENARIO": scenario,
+                "FAKE_AGY_RELEASE": str(self.root / "release"),
                 "FAKE_AGY_EVIDENCE": str(self.evidence_path),
                 "FAKE_AGY_CONVERSATION": "11111111-2222-3333-4444-555555555555",
                 "FAKE_AGY_WITHDRAWN_MARKER": str(self.root / "withdrawn-marker"),
@@ -545,31 +550,157 @@ class V2AntigravityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         step = json.loads(evidence["last_record"]["raw_text"])["step_update"]
         self.assertEqual(step["step_type"], "brand_new_step")
 
-    async def test_delivered_answer_with_a_stale_result_error_completes(self):
-        service, _ = self.build_service("result_error")
-        await service.ensure_generation(self.binding_id, self.spec)
-        request = self.turn(bootstrap={"history": []})
-        events = await collect(service, self.binding_id, request)
-        self.assertEqual(events[-1].event_type, "done")
-        self.assertEqual(events[-1].payload, {"finish_reason": "stop"})
-        evidence = json.loads(
+    def diagnostics_file(self, request):
+        return json.loads(
             (self.root / "diagnostics" / "antigravity" / str(self.binding_id)
              / f"{request.request_id}.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(evidence["error_code"], "agy_result_error_ignored")
+
+    async def run_first_turn(self, scenario, **config_overrides):
+        service, adapter = self.build_service(scenario, **config_overrides)
+        await service.ensure_generation(self.binding_id, self.spec)
+        request = self.turn(bootstrap={"history": []})
+        events = await collect(service, self.binding_id, request)
+        return service, adapter, request, events
+
+    @contextlib.contextmanager
+    def release_after_stderr(self, count):
+        """Release the fixture once the Runtime has recorded ``count`` stderr lines."""
+
+        original = FailureDiagnostics.record_stderr
+        seen = 0
+
+        def recording(diagnostics, line):
+            nonlocal seen
+            text = original(diagnostics, line)
+            seen += 1
+            if seen == count:
+                (self.root / "release").touch()
+            return text
+
+        with mock.patch.object(FailureDiagnostics, "record_stderr", recording):
+            yield
+
+    @staticmethod
+    def stderr_warnings(logs):
+        return [line for line in logs.output if "[agy-stderr]" in line]
+
+    async def test_answer_with_a_result_error_fails_and_keeps_its_text(self):
+        # Gate B1 (XinyiS7/ExoCore#80): text, then result ERROR, no error step.
+        _, _, request, events = await self.run_first_turn("result_error")
+        self.assertEqual(
+            [event.payload["text"] for event in events if event.event_type == "content_delta"],
+            ["fixture-answer"],
+        )
+        self.assertEqual(events[-1].payload, {"code": "agy_result_error"})
+        self.assertEqual(events[-1].terminal_status, "failed")
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(evidence["error_code"], "agy_result_error")
         result = json.loads(evidence["result_record"]["raw_text"])["result"]
-        self.assertEqual((result["status"], result["response"]), ("ERROR", "fixture-answer"))
-        self.assertEqual(evidence["last_record"], evidence["result_record"])
+        self.assertEqual(result["status"], "ERROR")
+
+    async def test_turn_stderr_is_recorded_and_the_turn_completes(self):
+        # Gate A1: stderr -> handshake -> text -> SUCCESS.
+        with self.release_after_stderr(1), self.assertLogs(_PROCESS_LOGGER, "WARNING") as logs:
+            service, _, request, events = await self.run_first_turn("stderr_then_answer")
+        self.assertEqual(events[-1].event_type, "done")
+        self.assertNotIn("fixture stderr warning", repr([event.payload for event in events]))
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(evidence["error_code"], "agy_info")
+        self.assertEqual(evidence["stderr_lines"], ["fixture stderr warning"])
+        self.assertEqual(evidence["stderr_dropped"], 0)
+        self.assertEqual(len(self.stderr_warnings(logs)), 1)
+        spawned = self.spawn_count()
+        again = await collect(service, self.binding_id, self.turn())
+        self.assertEqual(again[-1].event_type, "done")
+        self.assertEqual(self.spawn_count(), spawned)
+
+    async def test_quota_stderr_before_a_result_error_is_kept_with_the_failure(self):
+        # Gate A2: error_message -> quota stderr -> handshake -> result ERROR.
+        with self.release_after_stderr(1), self.assertLogs(_PROCESS_LOGGER, "WARNING"):
+            _, _, request, events = await self.run_first_turn("quota_stderr_result_error")
+        self.assertEqual(events[-1].payload, {"code": "agy_result_error"})
+        self.assertEqual(events[-1].terminal_status, "failed")
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(
+            evidence["stderr_lines"], ["Individual quota reached. Resets in 21h14m24s."]
+        )
+        result = json.loads(evidence["result_record"]["raw_text"])["result"]
+        self.assertEqual(result["status"], "ERROR")
+
+    async def test_stderr_then_exit_stays_an_indeterminate_eof(self):
+        # Gate A3: stderr -> handshake -> EOF.
+        with self.release_after_stderr(1), self.assertLogs(_PROCESS_LOGGER, "WARNING"):
+            _, _, request, events = await self.run_first_turn("stderr_then_eof")
+        self.assertEqual(events[-1].payload, {"code": "agy_unexpected_eof"})
+        self.assertEqual(events[-1].terminal_status, "indeterminate")
+        self.assertEqual(
+            self.diagnostics_file(request)["stderr_lines"], ["fixture stderr warning"]
+        )
+
+    async def test_stderr_inside_the_settle_window_keeps_the_result(self):
+        # Gate A4: the fixture is released only once the settle window is open.
+        service, adapter = self.build_service("stderr_in_settle", result_settle_seconds=2)
+        original_settle = adapter.supervisor._assert_quiet_after_result
+
+        async def settle(session, diagnostics=None):
+            (self.root / "release").touch()
+            return await original_settle(session, diagnostics)
+
+        adapter.supervisor._assert_quiet_after_result = settle
+        await service.ensure_generation(self.binding_id, self.spec)
+        request = self.turn(bootstrap={"history": []})
+        with self.assertLogs(_PROCESS_LOGGER, "WARNING"):
+            events = await collect(service, self.binding_id, request)
+        self.assertEqual(events[-1].event_type, "done")
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(evidence["error_code"], "agy_info")
+        self.assertEqual(evidence["stderr_lines"], ["fixture settle stderr"])
+
+    async def test_turn_stderr_is_bounded_and_logged_once(self):
+        # Gate A6: 25 stderr lines, then SUCCESS.
+        with self.release_after_stderr(25), self.assertLogs(_PROCESS_LOGGER, "WARNING") as logs:
+            _, _, request, events = await self.run_first_turn("stderr_flood")
+        self.assertEqual(events[-1].event_type, "done")
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(
+            evidence["stderr_lines"], [f"fixture stderr line {index}" for index in range(20)]
+        )
+        self.assertEqual(evidence["stderr_dropped"], 5)
+        self.assertEqual(len(self.stderr_warnings(logs)), 1)
+
+    async def test_large_tool_frame_within_the_default_limit_is_parsed(self):
+        # Gate C1: ~200 KiB tool DONE frame, default max_frame_bytes.
+        _, _, _, events = await self.run_first_turn("large_tool_frame")
+        self.assertEqual(events[-1].event_type, "done")
+
+    async def assert_oversize_frame(self, scenario, channel):
+        _, _, request, events = await self.run_first_turn(scenario, max_frame_bytes=4096)
+        self.assertEqual(events[-1].payload, {"code": "agy_frame_oversize"})
+        self.assertEqual(events[-1].terminal_status, "indeterminate")
+        evidence = self.diagnostics_file(request)
+        self.assertEqual(evidence["last_record"], {"channel": channel, "oversize": True})
+        self.assertEqual(evidence["stderr_lines"], [])
+
+    async def test_oversize_stdout_frame_is_its_own_indeterminate_error(self):
+        # Gate C2 (stdout): one line over max_frame_bytes.
+        await self.assert_oversize_frame("oversize_stdout", "stdout")
+
+    async def test_oversize_stderr_frame_is_its_own_indeterminate_error(self):
+        # Gate C2 (stderr): "diagnostic only" never admits an over-limit line.
+        await self.assert_oversize_frame("oversize_stderr", "stderr")
+
+    async def test_oversize_init_frame_ends_the_fresh_generation(self):
+        # Gate C3: the init frame itself overruns the limit.
+        service, adapter, _, events = await self.run_first_turn("normal", max_frame_bytes=256)
+        self.assertEqual(events[-1].payload, {"code": "agy_frame_oversize"})
+        self.assertFalse(any(item["kind"] == "turn" for item in self.evidence()))
+        self.assertNotIn(str(self.binding_id), adapter.supervisor._sessions)
 
     async def test_result_error_without_any_answer_still_fails(self):
         evidence = await self.failure_evidence("result_error_no_text", "agy_result_error")
         result = json.loads(evidence["result_record"]["raw_text"])["result"]
         self.assertEqual(result["status"], "ERROR")
-
-    async def test_stderr_keeps_original_line(self):
-        evidence = await self.failure_evidence("stderr", "agy_stderr")
-        self.assertEqual(evidence["last_record"]["channel"], "stderr")
-        self.assertEqual(evidence["last_record"]["raw_text"], "fixture stderr warning" + os.linesep)
 
     async def test_result_tail_keeps_both_result_and_trigger(self):
         evidence = await self.failure_evidence("event_after_result", "agy_event_after_result")

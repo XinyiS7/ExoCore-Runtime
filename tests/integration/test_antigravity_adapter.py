@@ -751,7 +751,6 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
             ("event_after_result", "agy_event_after_result"),
             ("malformed_stream", "agy_malformed_ndjson"),
             ("unexpected_eof", "agy_unexpected_eof"),
-            ("stderr", "agy_stderr"),
             ("no_receipt", "ephemeral_receipt_missing"),
         ):
             with self.subTest(scenario=scenario):
@@ -1239,14 +1238,42 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(generation.provider_session_id)
         self.assertFalse(any(item["kind"] == "turn" for item in self.evidence()))
 
+    async def release_tail_and_wait_for(self, adapter, channel) -> None:
+        """Release the post-result tail and wait until it sits in the queue."""
+
+        (self.root / "tail-release").touch()
+        queue = adapter.supervisor._sessions[str(self.binding_id)].queue
+        deadline = asyncio.get_running_loop().time() + 5
+        while not any(
+            tag == channel and isinstance(line, bytes) for tag, line in list(queue._queue)
+        ):
+            self.assertLess(asyncio.get_running_loop().time(), deadline)
+            await asyncio.sleep(0.01)
+
+    async def test_between_turn_stderr_is_dropped_and_the_process_kept(self) -> None:
+        # Gate A5 (stderr): first turn settled -> release -> stderr queued -> second turn.
+        service, adapter = self.build_service("stderr_after_result")
+        await service.ensure_generation(self.binding_id, self.spec)
+        first_events = await collect(service, self.binding_id, self.turn(bootstrap={"history": []}))
+        self.assertEqual(first_events[-1].event_type, "done")
+        await self.release_tail_and_wait_for(adapter, "stderr")
+        with self.assertLogs("exocore_runtime.providers.antigravity.process", "WARNING") as logs:
+            second_events = await collect(service, self.binding_id, self.turn())
+        self.assertEqual(second_events[-1].event_type, "done")
+        self.assertTrue(any("between turns" in line for line in logs.output))
+        self.assertEqual(
+            len({item["pid"] for item in self.evidence() if item["kind"] == "turn"}), 1
+        )
+        self.assertEqual(len([item for item in self.evidence() if item["kind"] == "turn"]), 2)
+
     async def test_delayed_result_tail_is_rejected_before_next_stdin_send(self) -> None:
-        service, _ = self.build_service("delayed_event_after_result")
+        # Gate A5 (stdout): the same sequence still ends the generation.
+        service, adapter = self.build_service("delayed_event_after_result")
         await service.ensure_generation(self.binding_id, self.spec)
         first = self.turn(bootstrap={"history": []})
         first_events = await collect(service, self.binding_id, first)
         self.assertEqual(first_events[-1].event_type, "done")
-        (self.root / "tail-release").touch()
-        await asyncio.sleep(0.1)
+        await self.release_tail_and_wait_for(adapter, "stdout")
         second = self.turn()
         second_events = await collect(service, self.binding_id, second)
         self.assertEqual(second_events[-1].payload, {"code": "agy_unsolicited_output"})
@@ -1269,76 +1296,45 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].event_type, "done")
         self.assertEqual(len([item for item in self.evidence() if item["kind"] == "turn"]), 1)
 
-    async def test_verified_1_2_4_version_is_accepted(self) -> None:
-        service, _ = self.build_service("version_1_2_4")
-        await service.ensure_generation(self.binding_id, self.spec)
+    async def test_versions_below_1_5_13_are_rejected_before_user_stdin(self) -> None:
+        """XinyiS7/ExoCore#80: the floor is the 1.5.13 retry-result fix."""
 
-        events = await collect(
-            service,
-            self.binding_id,
-            self.turn(bootstrap={"history": []}),
+        for scenario in (
+            "version_1_2_4",
+            "version_1_3_0",
+            "version_1_3_9",
+            "version_1_5_0",
+            "version_1_5_9",
+            "version_1_5_12",
+        ):
+            with self.subTest(scenario=scenario):
+                events = await self.first_turn_in_own_root(scenario)
+                self.assertEqual(events[-1].payload, {"code": "agy_version_unsupported"})
+                self.assertFalse(any(item["kind"] == "turn" for item in self.evidence()))
+
+    async def test_1_5_13_and_production_1_5_19_are_accepted(self) -> None:
+        # 1.5.13 is the fixture default ("normal").
+        for scenario in ("normal", "version_1_5_19"):
+            with self.subTest(scenario=scenario):
+                events = await self.first_turn_in_own_root(scenario)
+                self.assertEqual(events[-1].event_type, "done")
+                self.assertEqual(
+                    len([item for item in self.evidence() if item["kind"] == "turn"]), 1
+                )
+
+    async def first_turn_in_own_root(self, scenario):
+        scenario_root = self.root / f"version-{scenario}"
+        scenario_root.mkdir()
+        self.state_path = scenario_root / "runtime.sqlite3"
+        self.data_root = scenario_root / "providers"
+        self.evidence_path = scenario_root / "evidence.jsonl"
+        service, _ = self.build_service(scenario)
+        binding_id = uuid4()
+        await service.ensure_generation(
+            binding_id,
+            self.spec.model_copy(update={"bootstrap_fingerprint": f"bootstrap-{scenario}"}),
         )
-
-        self.assertEqual(events[-1].event_type, "done")
-        self.assertEqual(len([item for item in self.evidence() if item["kind"] == "turn"]), 1)
-
-    async def test_verified_1_3_0_version_is_accepted(self) -> None:
-        """Captured 1.3.0 evidence widened the envelope to >=1.1.20,<1.4."""
-
-        service, _ = self.build_service("version_1_3_0")
-        await service.ensure_generation(self.binding_id, self.spec)
-
-        events = await collect(
-            service,
-            self.binding_id,
-            self.turn(bootstrap={"history": []}),
-        )
-
-        self.assertEqual(events[-1].event_type, "done")
-        self.assertEqual(len([item for item in self.evidence() if item["kind"] == "turn"]), 1)
-
-    async def test_later_1_3_patch_version_is_accepted(self) -> None:
-        """The upper bound is an exclusive minor: any 1.3.x stamp is accepted."""
-
-        service, _ = self.build_service("version_1_3_9")
-        await service.ensure_generation(self.binding_id, self.spec)
-
-        events = await collect(
-            service,
-            self.binding_id,
-            self.turn(bootstrap={"history": []}),
-        )
-
-        self.assertEqual(events[-1].event_type, "done")
-
-    async def test_verified_1_5_0_version_is_accepted(self) -> None:
-        """Alicia's official 1.5.0 upgrade widened the envelope to <1.6."""
-
-        service, _ = self.build_service("version_1_5_0")
-        await service.ensure_generation(self.binding_id, self.spec)
-
-        events = await collect(
-            service,
-            self.binding_id,
-            self.turn(bootstrap={"history": []}),
-        )
-
-        self.assertEqual(events[-1].event_type, "done")
-        self.assertEqual(len([item for item in self.evidence() if item["kind"] == "turn"]), 1)
-
-    async def test_later_1_5_patch_version_is_accepted(self) -> None:
-        """The upper bound is an exclusive minor: any 1.5.x stamp is accepted."""
-
-        service, _ = self.build_service("version_1_5_9")
-        await service.ensure_generation(self.binding_id, self.spec)
-
-        events = await collect(
-            service,
-            self.binding_id,
-            self.turn(bootstrap={"history": []}),
-        )
-
-        self.assertEqual(events[-1].event_type, "done")
+        return await collect(service, binding_id, self.turn(bootstrap={"history": []}))
 
     async def test_startup_faults_fail_before_user_stdin_and_timeout_process_is_reaped(self) -> None:
         scenarios = {

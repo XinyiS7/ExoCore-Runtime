@@ -1,4 +1,4 @@
-"""Strict official AGY >=1.1.20,<1.6 NDJSON parsing and normalized rendering."""
+"""Strict official AGY >=1.5.13,<1.6 NDJSON parsing and normalized rendering."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from exocore_runtime.errors import ProviderAdapterError
 from exocore_runtime.providers.antigravity.mcp_policy import MCP_SERVER_NAME
 
 _LOGGER = logging.getLogger(__name__)
-_STALE_ERROR_LOG_LIMIT = 300
 
 
 _LIFECYCLE_STEP_TYPES = frozenset({"user_input", "checkpoint", "system_message"})
@@ -190,15 +189,6 @@ class AgyTurnNormalizer:
         self.conversation_id = conversation_id
         self.active_mcp_tool_names = frozenset(active_mcp_tool_names)
         self.result_seen = False
-        # A result frame may replay an error the provider already reported in an
-        # earlier turn (observed: an old 429 quota message carried across
-        # models). Only a turn whose latest answer attempt produced text and did
-        # not fail proves the request ran, so an uncorroborated error then
-        # cannot describe this turn. Only agent_response/ERROR clears this: a
-        # thought or tool ERROR says nothing about the answer. Any later
-        # content_delta (the provider's own retry) sets it again.
-        self.latest_answer_attempt_viable = False
-        self.ignored_result_error: str | None = None
         self._answer_chars = 0
         # Steps and step states we do not model are kept as traceable notes
         # instead of ending the session: a step describes one attempt, and AGY
@@ -267,7 +257,6 @@ class AgyTurnNormalizer:
             if text:
                 event_type = _TEXT_STEP_TYPES[step_type]
                 if event_type == "content_delta":
-                    self.latest_answer_attempt_viable = True
                     self._answer_chars += len(text)
                 events.append(ProviderEvent(event_type=event_type, payload={"text": text}))
             elif state_modeled:
@@ -343,7 +332,6 @@ class AgyTurnNormalizer:
         restarted the answer. Body text never enters the note or the log.
         """
 
-        self.latest_answer_attempt_viable = False
         self._note_step(step, answer_chars=self._answer_chars)
         _LOGGER.warning(
             "[agy-attempt] answer attempt failed: step_index=%d step_type=%s state=%s answer_chars=%d",
@@ -380,22 +368,10 @@ class AgyTurnNormalizer:
                     payload={"finish_reason": "stop"},
                 )
             )
-        elif self.latest_answer_attempt_viable:
-            # Keep the raw error for private diagnosis, but do not fail a turn
-            # whose answer already arrived: no answer error step followed it.
-            raw_error = result.get("error")
-            self.ignored_result_error = raw_error if isinstance(raw_error, str) else ""
-            _LOGGER.warning(
-                "[agy-result] ignored uncorroborated result error: %s",
-                self.ignored_result_error[:_STALE_ERROR_LOG_LIMIT],
-            )
-            events.append(
-                ProviderEvent(
-                    event_type="done",
-                    payload={"finish_reason": "stop"},
-                )
-            )
         else:
+            # Only SUCCESS completes a turn. Any other status fails it, even
+            # with answer text already streamed: that text is kept as a partial
+            # answer under an error, the same as a direct-API turn cut short.
             events.append(
                 ProviderEvent(
                     event_type="error",

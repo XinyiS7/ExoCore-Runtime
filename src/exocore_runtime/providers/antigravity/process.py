@@ -98,17 +98,37 @@ def _tool_step(parsed: object) -> dict | None:
     return step
 
 
+class _FrameOversize:
+    """Queue marker: one line overran ``max_frame_bytes`` and was never read.
+
+    It is a distinct object so it can never be mistaken for the ``None`` EOF
+    marker, and the stream that produced it sends nothing after it.
+    """
+
+    __slots__ = ()
+
+
+_FRAME_OVERSIZE = _FrameOversize()
+QueueItem = tuple[str, bytes | _FrameOversize | None]
+
+
+def _stderr_excerpt(line: bytes | None, secret_values: tuple[str, ...] = ()) -> str:
+    """A bounded, credential-redacted stderr excerpt for the terminal log."""
+
+    excerpt = (line or b"").decode("utf-8", errors="replace").strip()
+    for secret in secret_values:
+        if secret:
+            excerpt = excerpt.replace(secret, "[REDACTED]")
+    return excerpt[:_STDERR_LOG_LIMIT]
+
+
 def _log_init_stderr(
     line: bytes | None,
     secret_values: tuple[str, ...] = (),
 ) -> None:
     """Keep a bounded, credential-redacted init stderr excerpt for diagnosis."""
 
-    excerpt = (line or b"").decode("utf-8", errors="replace").strip()
-    for secret in secret_values:
-        if secret:
-            excerpt = excerpt.replace(secret, "[REDACTED]")
-    _LOGGER.warning("[agy-init] stderr: %s", excerpt[:_STDERR_LOG_LIMIT])
+    _LOGGER.warning("[agy-init] stderr: %s", _stderr_excerpt(line, secret_values))
 
 
 def _resolve_github_token() -> str | None:
@@ -187,6 +207,9 @@ class AgyProcessConfig:
     hard_timeout_seconds: float = 1800.0
     close_timeout_seconds: float = 5.0
     result_settle_seconds: float = 0.1
+    # One NDJSON line may carry a whole tool output; asyncio's 64 KiB default
+    # would turn a large frame into a fake EOF.
+    max_frame_bytes: int = 16 * 1024 * 1024
     require_official_executable: bool = True
     environment_overrides: Mapping[str, str] = field(default_factory=dict, repr=False)
     diagnostic_secret_values: tuple[str, ...] = field(default=(), repr=False)
@@ -222,7 +245,7 @@ class GenerationLayout:
 class _ProcessSession:
     layout: GenerationLayout
     process: asyncio.subprocess.Process
-    queue: asyncio.Queue[tuple[str, bytes | None]]
+    queue: asyncio.Queue[QueueItem]
     reader_tasks: tuple[asyncio.Task[None], asyncio.Task[None]]
     provider_session_id: str
     job_handle: int | None = None
@@ -349,9 +372,13 @@ class AgyProcessSupervisor:
                     hard_timeout=self.config.hard_timeout_seconds,
                 )
                 tag, line = await self._next_item(session, timeout, timeout_code)
+                self._reject_oversize(tag, line, diagnostics)
                 diagnostics.observe(tag, line)
                 if tag == "stderr":
-                    raise ProviderAdapterError("agy_stderr", terminal_status="indeterminate")
+                    # Diagnostic only: AGY prints retries and warnings here
+                    # while the turn goes on, so the stream decides the turn.
+                    self._record_turn_stderr(line, diagnostics)
+                    continue
                 if line is None:
                     raise ProviderAdapterError("agy_unexpected_eof", terminal_status="indeterminate")
                 parsed = parse_line(line)
@@ -398,11 +425,7 @@ class AgyProcessSupervisor:
                         diagnostics.persist(
                             terminals[0].payload["code"], normalizer.unrecognized_steps
                         )
-                    elif normalizer.ignored_result_error is not None:
-                        diagnostics.persist(
-                            "agy_result_error_ignored", normalizer.unrecognized_steps
-                        )
-                    elif normalizer.unrecognized_steps:
+                    elif normalizer.unrecognized_steps or diagnostics.stderr_seen:
                         diagnostics.persist("agy_info", normalizer.unrecognized_steps)
                     # Record the request-scoped process candidate before the
                     # claim is released: a cancel interleaving at that await
@@ -704,7 +727,11 @@ class AgyProcessSupervisor:
             if match is None:
                 raise ProviderAdapterError("agy_version_invalid", fatal_generation=True)
             major, minor, patch = (int(part) for part in match.groups())
-            # Compatibility envelope: >=1.1.20,<1.6. Production fixtures cover
+            # Compatibility envelope: >=1.5.13,<1.6. The floor is set by the
+            # 1.5.13 changelog: after an internal retry the result status is
+            # SUCCESS, so any other status can be read as a failed turn
+            # (XinyiS7/ExoCore#80). Earlier lines are rejected rather than
+            # kept on a version-specific branch. Production fixtures cover
             # 1.2.4 plus 1.2.5 tool success/failure; CP5 additionally captured
             # 1.2.7 isolated-profile MCP/quota preflight evidence with zero model
             # turns. 1.3.0 carries its own capture
@@ -714,7 +741,7 @@ class AgyProcessSupervisor:
             # Alicia's live official-CLI upgrades (XinyiS7/ExoCore#64 and #104)
             # instead of new captures. Minor boundaries stay fail-closed: the
             # next minor (1.6.x) is rejected until it is verified again.
-            if (major, minor, patch) < (1, 1, 20) or (major, minor) >= (1, 6):
+            if (major, minor, patch) < (1, 5, 13) or (major, minor) >= (1, 6):
                 raise ProviderAdapterError("agy_version_unsupported", fatal_generation=True)
             models_stdout = await self._run_bounded(
                 (*self.config.command_prefix, "models"),
@@ -854,6 +881,7 @@ class AgyProcessSupervisor:
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=creationflags,
                 start_new_session=start_new_session,
+                limit=self.config.max_frame_bytes,
             )
         except (OSError, ValueError) as exc:
             raise ProviderAdapterError("agy_spawn_failed", fatal_generation=True) from exc
@@ -867,7 +895,7 @@ class AgyProcessSupervisor:
             process.kill()
             await process.wait()
             raise
-        queue: asyncio.Queue[tuple[str, bytes | None]] = asyncio.Queue()
+        queue: asyncio.Queue[QueueItem] = asyncio.Queue()
         stdout_task = asyncio.create_task(self._pump("stdout", process.stdout, queue))
         stderr_task = asyncio.create_task(self._pump("stderr", process.stderr, queue))
         provisional = _ProcessSession(
@@ -884,6 +912,7 @@ class AgyProcessSupervisor:
                 self.config.init_timeout_seconds,
                 "agy_init_timeout",
             )
+            self._reject_oversize(tag, line, init=True)
             if tag == "stderr":
                 _log_init_stderr(
                     line,
@@ -912,20 +941,77 @@ class AgyProcessSupervisor:
                 original_error.add_note("init cleanup also failed")
             raise
 
+    def _reject_unsolicited_output(self, session: _ProcessSession) -> None:
+        """Drain output that arrived between turns before the next request.
+
+        Stderr lines are dropped with one warning per drain; any stdout line,
+        stdout EOF or oversize frame still ends the generation.
+        """
+
+        first_stderr: bytes | None = None
+        stderr_count = 0
+        try:
+            while True:
+                try:
+                    tag, line = session.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                if line is _FRAME_OVERSIZE:
+                    # Pre-request: the existing force-close path for this
+                    # point is the fatal generation flag the adapter acts on.
+                    raise ProviderAdapterError(
+                        "agy_frame_oversize",
+                        terminal_status="indeterminate",
+                        fatal_generation=True,
+                    )
+                if tag == "stderr":
+                    if line is not None:
+                        stderr_count += 1
+                        first_stderr = first_stderr or line
+                    continue
+                raise ProviderAdapterError(
+                    "agy_unsolicited_output",
+                    terminal_status="indeterminate",
+                    fatal_generation=True,
+                )
+        finally:
+            if stderr_count:
+                _LOGGER.warning(
+                    "[agy-stderr] between turns binding_id=%s: %s (+%d more)",
+                    session.layout.binding_id,
+                    _stderr_excerpt(first_stderr, self._stderr_secrets()),
+                    stderr_count - 1,
+                )
+
+    def _stderr_secrets(self) -> tuple[str, ...]:
+        return (*self.config.diagnostic_secret_values, self.config.github_token or "")
+
     @staticmethod
-    def _reject_unsolicited_output(session: _ProcessSession) -> None:
-        while True:
-            try:
-                tag, line = session.queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            if tag == "stderr" and line is None:
-                continue
-            raise ProviderAdapterError(
-                "agy_unsolicited_output",
-                terminal_status="indeterminate",
-                fatal_generation=True,
-            )
+    def _record_turn_stderr(line: bytes, diagnostics: FailureDiagnostics) -> None:
+        """Keep one turn stderr line as evidence; only the first is logged."""
+
+        first = diagnostics.stderr_seen == 0
+        text = diagnostics.record_stderr(line)
+        if first:
+            _LOGGER.warning("[agy-stderr] %s", text.strip()[:_STDERR_LOG_LIMIT])
+
+    @staticmethod
+    def _reject_oversize(
+        tag: str,
+        line: object,
+        diagnostics: FailureDiagnostics | None = None,
+        *,
+        init: bool = False,
+    ) -> None:
+        """Fail on an over-limit frame before it can look like EOF or a line."""
+
+        if line is not _FRAME_OVERSIZE:
+            return
+        if diagnostics is not None:
+            diagnostics.observe_oversize(tag)
+        if init:
+            raise ProviderAdapterError("agy_frame_oversize", fatal_generation=True)
+        raise ProviderAdapterError("agy_frame_oversize", terminal_status="indeterminate")
 
     async def _assert_ready_after_init(self, session: _ProcessSession) -> None:
         deadline = time.monotonic() + self.config.result_settle_seconds
@@ -937,6 +1023,7 @@ class AgyProcessSupervisor:
                 tag, line = await asyncio.wait_for(session.queue.get(), timeout=remaining)
             except TimeoutError:
                 return
+            self._reject_oversize(tag, line, init=True)
             if tag == "stderr" and line is None:
                 continue
             if tag == "stderr":
@@ -961,12 +1048,15 @@ class AgyProcessSupervisor:
                 tag, line = await asyncio.wait_for(session.queue.get(), timeout=remaining)
             except TimeoutError:
                 return
+            self._reject_oversize(tag, line, diagnostics)
             if tag == "stderr" and line is None:
                 continue
             if diagnostics is not None:
                 diagnostics.observe(tag, line)
             if tag == "stderr":
-                raise ProviderAdapterError("agy_stderr", terminal_status="indeterminate")
+                if diagnostics is not None:
+                    self._record_turn_stderr(line, diagnostics)
+                continue
             if line is None:
                 raise ProviderAdapterError("agy_exit_after_result", terminal_status="indeterminate")
             payload = parse_line(line)
@@ -998,7 +1088,7 @@ class AgyProcessSupervisor:
         session: _ProcessSession,
         timeout: float,
         timeout_code: str,
-    ) -> tuple[str, bytes | None]:
+    ) -> QueueItem:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -1274,16 +1364,24 @@ class AgyProcessSupervisor:
     async def _pump(
         tag: str,
         stream: asyncio.StreamReader,
-        queue: asyncio.Queue[tuple[str, bytes | None]],
+        queue: asyncio.Queue[QueueItem],
     ) -> None:
+        # Exactly one closing marker per stream: EOF, or oversize instead of it.
+        closing: bytes | _FrameOversize | None = None
         try:
             while True:
-                line = await stream.readline()
+                try:
+                    line = await stream.readline()
+                except ValueError:
+                    # StreamReader's limit overrun: the line is lost, so the
+                    # stream can no longer be trusted to stay frame-aligned.
+                    closing = _FRAME_OVERSIZE
+                    break
                 if not line:
                     break
                 await queue.put((tag, line))
         finally:
-            await queue.put((tag, None))
+            await queue.put((tag, closing))
 
     @staticmethod
     def _parse_models(stdout: bytes) -> frozenset[str]:

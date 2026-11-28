@@ -29,6 +29,10 @@ _BEARER = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
 _PROVIDER_ERROR_STEP_TYPE = 17
 _PRINTABLE_RUN = re.compile(rb"[\x20-\x7e]{50,}")
 _PROVIDER_ERROR_LIMIT = 2000
+# A turn's stderr is evidence, never terminal truth: keep a bounded, redacted
+# excerpt and count the rest.
+_STDERR_LINE_LIMIT = 20
+_STDERR_TEXT_LIMIT = 2000
 
 
 class FailureDiagnostics:
@@ -56,6 +60,27 @@ class FailureDiagnostics:
         self.last_record: dict | None = None
         self.result_record: dict | None = None
         self.provider_error: dict | None = None
+        self.stderr_lines: list[str] = []
+        self.stderr_dropped = 0
+
+    @property
+    def stderr_seen(self) -> int:
+        return len(self.stderr_lines) + self.stderr_dropped
+
+    def record_stderr(self, line: bytes) -> str:
+        """Keep one turn stderr line within the bound; return its redacted text."""
+
+        text = self._redact(line.decode("utf-8", errors="replace")).rstrip()
+        if len(self.stderr_lines) < _STDERR_LINE_LIMIT:
+            self.stderr_lines.append(text[:_STDERR_TEXT_LIMIT])
+        else:
+            self.stderr_dropped += 1
+        return text
+
+    def observe_oversize(self, channel: str) -> None:
+        """An over-limit line is recorded by channel only; its bytes were never read."""
+
+        self.last_record = {"channel": channel, "oversize": True}
 
     def observe(self, channel: str, line: bytes | None) -> None:
         if line is None:
@@ -133,6 +158,8 @@ class FailureDiagnostics:
             "result_record": self.result_record,
             "provider_error": self.provider_error,
             "notes": notes or [],
+            "stderr_lines": self.stderr_lines,
+            "stderr_dropped": self.stderr_dropped,
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

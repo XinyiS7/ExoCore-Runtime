@@ -1031,17 +1031,15 @@ class StaleResultErrorTests(unittest.TestCase):
         from exocore_runtime.providers.antigravity.ndjson import AgyTurnNormalizer
         return AgyTurnNormalizer(self.conversation)
 
-    def test_delivered_answer_turns_a_stale_error_into_done(self):
+    def test_delivered_answer_does_not_turn_a_result_error_into_done(self):
+        # XinyiS7/ExoCore#80: only SUCCESS completes a turn; streamed text
+        # stays a partial answer under the error.
         normalizer = self.normalizer()
         normalizer.consume(self.step(1, "agent_response", "answer"))
         events = normalizer.consume(self.result("ERROR"))
         self.assertEqual(
-            [(event.event_type, event.payload) for event in events],
-            [("done", {"finish_reason": "stop"})],
-        )
-        self.assertEqual(
-            normalizer.ignored_result_error,
-            "Individual quota reached. Resets in 21h14m24s.",
+            [(event.event_type, event.payload, event.terminal_status) for event in events],
+            [("error", {"code": "agy_result_error"}, "failed")],
         )
 
     def test_error_without_answer_text_stays_a_failure(self):
@@ -1052,7 +1050,6 @@ class StaleResultErrorTests(unittest.TestCase):
             [(event.event_type, event.payload) for event in events],
             [("error", {"code": "agy_result_error"})],
         )
-        self.assertEqual(normalizer.ignored_result_error, None)
 
     def test_thinking_only_does_not_count_as_a_delivered_answer(self):
         normalizer = self.normalizer()
