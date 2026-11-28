@@ -1,6 +1,6 @@
 # AGY 非正常回合 CP1 — stderr 不打断、result 诚实分类、帧上限 Plan
 
-> **状态：REVISED R2 — 待 Solaire 冻结确认**
+> **状态：FROZEN — Solaire review PASS（2026-11-28），授权砚按本 Plan 施工**
 > **日期：** 2026-11-28
 > **关联：** XinyiS7/ExoCore#80
 > **调查依据：** `ExoCore/Plan/design/Issue80_AGY_Abnormal_Turn_Investigation.md`（Solaire，ExoCore `45733d02`）
