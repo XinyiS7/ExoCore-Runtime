@@ -1,9 +1,11 @@
-"""Runtime v2 generation, resolution, activation, and turn orchestration."""
+"""Runtime v2 generation, resolution, activation, turn orchestration and delayed cleanup."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 import logging
 import threading
@@ -43,6 +45,44 @@ _NONTERMINAL_TYPES = frozenset(
 )
 _TERMINAL_TYPES = frozenset({"done", "error"})
 _LOGGER = logging.getLogger(__name__)
+
+# Host-local housekeeping window shared by Runtime periodic maintenance. The
+# window is not private to one job: later cleanups join the same constants and
+# ``next_maintenance_window`` instead of defining their own schedule.
+MAINTENANCE_WINDOW_WEEKDAY = 0  # Monday
+MAINTENANCE_WINDOW_HOUR = 3
+RETIRED_RETENTION_DAYS = 7
+
+
+@dataclass(frozen=True)
+class RetiredCleanupSummary:
+    """One maintenance round's counts; ``succeeded`` includes idempotent no-ops."""
+
+    scanned: int
+    succeeded: int
+    failed: int
+
+
+def next_maintenance_window(now: datetime) -> datetime:
+    """Next host-local maintenance window strictly after ``now``."""
+
+    candidate = now.replace(
+        hour=MAINTENANCE_WINDOW_HOUR,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    candidate += timedelta(days=(MAINTENANCE_WINDOW_WEEKDAY - now.weekday()) % 7)
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return candidate
+
+
+def _error_code(exc: BaseException) -> str:
+    """Bounded, path-free failure label for maintenance warnings."""
+
+    code = getattr(exc, "code", None)
+    return code if isinstance(code, str) else type(exc).__name__
 
 
 class ArbiterState(str, Enum):
@@ -105,6 +145,7 @@ class RuntimeService:
         self._generation_turn_locks_guard = asyncio.Lock()
         self._arbiters: dict[tuple[str, str], _RequestArbiter] = {}
         self._cancellation_tasks: set[asyncio.Task[bool]] = set()
+        self._maintenance_task: asyncio.Task[None] | None = None
         self._shutting_down = False
 
     async def ensure_generation(self, binding_id: UUID, spec: GenerationSpec) -> GenerationResult:
@@ -739,9 +780,13 @@ class RuntimeService:
         or refused by ``_shutting_down``; there is no in-between state
         (Law 8). Settlement tasks are shielded and never cancelled: the
         cancellation task itself is the terminal-truth owner.
+
+        Maintenance stops first so provider cleanup never races the shutdown
+        of the same provider instance.
         """
 
         self._shutting_down = True
+        await self._stop_maintenance()
         settlement_tasks = tuple(self._cancellation_tasks)
         if settlement_tasks:
             await asyncio.gather(
@@ -756,6 +801,109 @@ class RuntimeService:
         self._arbiters.clear()
         if any(isinstance(result, BaseException) for result in results):
             raise ProviderAdapterError("provider_shutdown_failed")
+
+    def start_maintenance(self) -> None:
+        """Start the single maintenance task; requires a running event loop.
+
+        Deliberately not started in ``__init__``: the service is constructed
+        synchronously (possibly before the loop exists), and the FastAPI
+        lifespan owns the loop-backed lifecycle.
+        """
+
+        if self._shutting_down:
+            raise ConflictError("runtime is shutting down")
+        if self._maintenance_task is not None:
+            raise ConflictError("maintenance is already running")
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+
+    async def scan_once(self, now: datetime) -> RetiredCleanupSummary:
+        """One idempotent delayed-cleanup round over durable retired truth.
+
+        The caller owns the clock. Candidates are provider-agnostic, so an
+        unknown runtime kind is a per-candidate failure instead of a fatal
+        scan error, and one failure never blocks the rest. Nothing here may
+        rewrite a generation's status.
+        """
+
+        candidates = self.store.retired_generations_older_than(
+            now - timedelta(days=RETIRED_RETENTION_DAYS)
+        )
+        succeeded = 0
+        failed = 0
+        for generation in candidates:
+            provider = self.providers.get(generation.runtime_kind)
+            if provider is None:
+                self._log_cleanup_failure(generation.binding_id, "unsupported_runtime_kind")
+                failed += 1
+                continue
+            try:
+                await provider.cleanup_retired(generation.binding_id)
+            except Exception as exc:
+                self._log_cleanup_failure(generation.binding_id, _error_code(exc))
+                failed += 1
+            else:
+                succeeded += 1
+        summary = RetiredCleanupSummary(
+            scanned=len(candidates),
+            succeeded=succeeded,
+            failed=failed,
+        )
+        _LOGGER.info(
+            "runtime retired generation cleanup round scanned=%d succeeded=%d failed=%d",
+            summary.scanned,
+            summary.succeeded,
+            summary.failed,
+        )
+        return summary
+
+    async def _maintenance_loop(self) -> None:
+        """Catch-up scan right after startup, then one round per window."""
+
+        await self._maintenance_round()
+        while True:
+            await self._sleep_until(next_maintenance_window(datetime.now()))
+            await self._maintenance_round()
+
+    async def _maintenance_round(self) -> None:
+        """A scan failure must not kill the loop; only cancellation may."""
+
+        try:
+            await self.scan_once(datetime.now(timezone.utc))
+        except Exception as exc:
+            _LOGGER.warning(
+                "runtime retired generation scan failed code=%s", _error_code(exc)
+            )
+
+    @staticmethod
+    async def _sleep_until(target: datetime) -> None:
+        """Sleep to one host-local target; a backward clock change re-sleeps."""
+
+        while True:
+            remaining = (target - datetime.now()).total_seconds()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(remaining)
+
+    async def _stop_maintenance(self) -> None:
+        task = self._maintenance_task
+        self._maintenance_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    @staticmethod
+    def _log_cleanup_failure(binding_id: str, code: str) -> None:
+        """One bounded warning; private directory contents never enter logs."""
+
+        _LOGGER.warning(
+            "runtime retired generation cleanup failed binding=%s code=%s",
+            binding_id,
+            code,
+        )
 
     async def _settle_cancellation(
         self,

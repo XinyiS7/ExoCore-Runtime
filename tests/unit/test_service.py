@@ -1,5 +1,7 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -8,12 +10,56 @@ from uuid import uuid4
 from exocore_runtime.contracts import GenerationSpec, TurnRequest
 from exocore_runtime.errors import ConflictError, RetiredError
 from exocore_runtime.providers.fake import DeterministicFakeAdapter
-from exocore_runtime.service import RuntimeService
+from exocore_runtime.service import RuntimeService, next_maintenance_window
 from exocore_runtime.state_store import RuntimeStateStore
 
 
 async def collect(service, binding_id, request):
     return [event async for event in service.stream_turn(binding_id, request)]
+
+
+def backdate_generation(store, binding_id, *, days_ago):
+    """Move one row's durable age without touching its status."""
+
+    value = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    connection = sqlite3.connect(store.path)
+    try:
+        connection.execute(
+            "UPDATE generations SET updated_at = ? WHERE binding_id = ?",
+            (value, binding_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def insert_retired_generation(store, binding_id, runtime_kind):
+    """Seed a durable candidate whose provider kind has no adapter."""
+
+    connection = sqlite3.connect(store.path)
+    try:
+        connection.execute(
+            "INSERT INTO generations(binding_id, identity_hash, runtime_kind, "
+            "bootstrap_fingerprint, system_instructions_sha256, status, updated_at) "
+            "VALUES (?, ?, ?, 'bootstrap-1', 'sha', 'retired', '2020-01-01 00:00:00')",
+            (binding_id, f"identity-{binding_id}", runtime_kind),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def updated_at_of(store, binding_id) -> str:
+    connection = sqlite3.connect(store.path)
+    try:
+        row = connection.execute(
+            "SELECT updated_at FROM generations WHERE binding_id = ?", (binding_id,)
+        ).fetchone()
+    finally:
+        connection.close()
+    return row[0]
 
 
 def turn(*, request_id=None, thinking="auto", bootstrap=None):
@@ -299,6 +345,117 @@ class RuntimeServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_events[0].sequence, 1)
         self.assertTrue(all(event.request_id == good.request_id for event in good_events))
         self.assertTrue(all(event.request_id == bad.request_id for event in bad_events))
+
+    async def test_scan_once_ignores_active_and_recently_retired_generations(self) -> None:
+        old_active = uuid4()
+        await self.service.ensure_generation(old_active, self.spec)
+        backdate_generation(self.store, str(old_active), days_ago=30)
+        recent = uuid4()
+        await self.service.ensure_generation(recent, self.spec)
+        await self.service.retire(recent, "done")
+        backdate_generation(self.store, str(recent), days_ago=1)
+
+        summary = await self.service.scan_once(datetime.now(timezone.utc))
+
+        self.assertEqual((summary.scanned, summary.succeeded, summary.failed), (0, 0, 0))
+        self.assertEqual(dict(self.provider.cleanup_retired_calls), {})
+        self.assertEqual(self.store.get_generation(str(old_active)).status, "starting")
+        self.assertEqual(self.store.get_generation(str(recent)).status, "retired")
+
+    async def test_scan_once_isolates_failures_and_never_rewrites_retired(self) -> None:
+        failing, healthy = uuid4(), uuid4()
+        for binding in (failing, healthy):
+            await self.service.ensure_generation(binding, self.spec)
+            await self.service.retire(binding, "done")
+            backdate_generation(self.store, str(binding), days_ago=8)
+        failing_stamp = updated_at_of(self.store, str(failing))
+        self.provider.fail_cleanup_retired(str(failing))
+
+        with self.assertLogs("exocore_runtime.service", level="WARNING") as logs:
+            summary = await self.service.scan_once(datetime.now(timezone.utc))
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(str(failing), logs.output[0])
+        self.assertIn("code=agy_artifact_cleanup_failed", logs.output[0])
+        self.assertEqual((summary.scanned, summary.succeeded, summary.failed), (2, 1, 1))
+        for binding in (failing, healthy):
+            self.assertEqual(self.store.get_generation(str(binding)).status, "retired")
+        self.assertEqual(updated_at_of(self.store, str(failing)), failing_stamp)
+        self.assertEqual(self.provider.cleanup_retired_calls[str(failing)], 1)
+        self.assertEqual(self.provider.cleanup_retired_calls[str(healthy)], 1)
+
+        # The failed candidate stays a candidate on the next round.
+        self.provider.clear_cleanup_retired_failures()
+        retried = await self.service.scan_once(datetime.now(timezone.utc))
+
+        self.assertEqual((retried.scanned, retried.succeeded, retried.failed), (2, 2, 0))
+        self.assertEqual(self.provider.cleanup_retired_calls[str(failing)], 2)
+        self.assertEqual(self.store.get_generation(str(failing)).status, "retired")
+
+    async def test_scan_once_counts_unknown_runtime_kind_without_stopping(self) -> None:
+        ghost = str(uuid4())
+        insert_retired_generation(self.store, ghost, "ghost")
+        healthy = uuid4()
+        await self.service.ensure_generation(healthy, self.spec)
+        await self.service.retire(healthy, "done")
+        backdate_generation(self.store, str(healthy), days_ago=8)
+
+        with self.assertLogs("exocore_runtime.service", level="WARNING") as logs:
+            summary = await self.service.scan_once(datetime.now(timezone.utc))
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("code=unsupported_runtime_kind", logs.output[0])
+        self.assertEqual((summary.scanned, summary.succeeded, summary.failed), (2, 1, 1))
+        self.assertEqual(self.provider.cleanup_retired_calls[str(healthy)], 1)
+        self.assertEqual(self.store.get_generation(ghost).status, "retired")
+
+    async def test_startup_scan_runs_and_shutdown_stops_the_maintenance_task(self) -> None:
+        stale = uuid4()
+        await self.service.ensure_generation(stale, self.spec)
+        await self.service.retire(stale, "done")
+        backdate_generation(self.store, str(stale), days_ago=8)
+
+        self.service.start_maintenance()
+        task = self.service._maintenance_task
+        self.assertIsNotNone(task)
+        with self.assertRaises(ConflictError):
+            self.service.start_maintenance()
+        for _ in range(500):
+            if self.provider.cleanup_retired_calls[str(stale)]:
+                break
+            await asyncio.sleep(0.001)
+        self.assertEqual(self.provider.cleanup_retired_calls[str(stale)], 1)
+
+        await self.service.shutdown()
+
+        self.assertIsNone(self.service._maintenance_task)
+        self.assertTrue(task.done())
+        self.assertTrue(task.cancelled())
+        self.assertNotIn(task, asyncio.all_tasks())
+
+
+class MaintenanceWindowTests(unittest.TestCase):
+    def test_window_is_the_next_monday_three_am(self) -> None:
+        monday = datetime(2026, 11, 23)
+        self.assertEqual(monday.weekday(), 0)
+        cases = (
+            (datetime(2026, 11, 22, 23, 59), datetime(2026, 11, 23, 3, 0)),
+            (datetime(2026, 11, 23, 2, 59), datetime(2026, 11, 23, 3, 0)),
+            (datetime(2026, 11, 23, 3, 0), datetime(2026, 11, 30, 3, 0)),
+            (datetime(2026, 11, 23, 3, 1), datetime(2026, 11, 30, 3, 0)),
+            (datetime(2026, 11, 24, 9, 0), datetime(2026, 11, 30, 3, 0)),
+            (datetime(2026, 11, 29, 23, 59), datetime(2026, 11, 30, 3, 0)),
+            (datetime(2026, 11, 30, 2, 0), datetime(2026, 11, 30, 3, 0)),
+        )
+        for now, expected in cases:
+            with self.subTest(now=now.isoformat()):
+                self.assertEqual(next_maintenance_window(now), expected)
+
+    def test_microseconds_never_shift_the_window(self) -> None:
+        now = datetime(2026, 11, 23, 2, 59, 59, 999999)
+        self.assertEqual(
+            next_maintenance_window(now), datetime(2026, 11, 23, 3, 0)
+        )
 
 
 if __name__ == "__main__":

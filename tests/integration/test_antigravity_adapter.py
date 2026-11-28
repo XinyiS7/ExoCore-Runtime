@@ -494,6 +494,40 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(restarted_adapter.supervisor.quota_snapshot, {"weekly": 84, "5h": 93})
 
+    async def test_cleanup_retired_force_closes_process_and_deletes_generation_root(self) -> None:
+        work_dir = self.root / "user-work"
+        user_file = work_dir / "notes" / "keep.txt"
+        user_file.parent.mkdir(parents=True)
+        user_file.write_text("user-owned", encoding="utf-8")
+        service, adapter = self.build_service(work_dir=work_dir)
+        await service.ensure_generation(self.binding_id, self.spec)
+        events = await collect(
+            service, self.binding_id, self.turn(bootstrap={"history": []})
+        )
+        self.assertEqual(events[-1].event_type, "done")
+        self.assertIn(str(self.binding_id), adapter.supervisor._sessions)
+        self.assertTrue(self.generation_root().is_dir())
+
+        # The #119 residue: durable retirement landed, provider cleanup did not.
+        service.store.retire_generation(str(self.binding_id), "retired-before-cleanup")
+
+        await adapter.cleanup_retired(str(self.binding_id))
+        # A repeat run is an idempotent success with no root and no process.
+        await adapter.cleanup_retired(str(self.binding_id))
+
+        self.assertFalse(self.generation_root().exists())
+        self.assertEqual(adapter.supervisor._sessions, {})
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "user-owned")
+
+    async def test_cleanup_retired_after_retire_never_reacquires_the_artifact_lock(self) -> None:
+        service, adapter = self.build_service()
+        await service.ensure_generation(self.binding_id, self.spec)
+
+        await asyncio.wait_for(service.retire(self.binding_id, "explicit"), timeout=10)
+        await asyncio.wait_for(adapter.cleanup_retired(str(self.binding_id)), timeout=10)
+
+        self.assertFalse(self.generation_root().exists())
+
     async def test_fake_request_control_is_rejected_and_later_bootstrap_has_no_row(self) -> None:
         service, _ = self.build_service()
         await service.ensure_generation(self.binding_id, self.spec)

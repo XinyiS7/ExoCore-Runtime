@@ -453,6 +453,12 @@ class V2HttpContractTests(unittest.TestCase):
         self.assertEqual(sum(self.provider.turn_sends.values()), sends_before)
         self.assertEqual(sum(self.provider.resolver_calls.values()), resolver_before)
 
+    def test_lifespan_starts_the_maintenance_task(self) -> None:
+        service = self.client.app.state.runtime_service
+        task = service._maintenance_task
+        self.assertIsNotNone(task)
+        self.assertFalse(task.done())
+
 
 if __name__ == "__main__":
     unittest.main()

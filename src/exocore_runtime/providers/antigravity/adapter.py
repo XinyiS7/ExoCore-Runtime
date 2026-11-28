@@ -442,16 +442,41 @@ class AntigravityAdapter:
     async def retire(self, binding_id: str, reason: str) -> None:
         lock = await self._artifact_lock(binding_id)
         async with lock:
-            await self.supervisor.close_binding(binding_id, force=False)
-            for key in [key for key in self._requests if key[0] == binding_id]:
-                self._requests.pop(key, None)
-            self.supervisor.discard_binding_proofs(binding_id)
-            root = self._generation_root(binding_id)
-            if root.exists():
-                try:
-                    shutil.rmtree(root)
-                except OSError as exc:
-                    raise ProviderAdapterError("agy_artifact_cleanup_failed") from exc
+            await self._cleanup_generation(binding_id, force=False)
+
+    async def cleanup_retired(self, binding_id: str) -> None:
+        """Maintenance cleanup for a generation whose durable truth is retired.
+
+        Takes this binding's artifact lock here; ``_cleanup_generation``
+        assumes the caller already holds it and never re-acquires, because
+        ``asyncio.Lock`` is not re-entrant and a nested acquire would deadlock
+        against ``retire()``.
+        """
+
+        lock = await self._artifact_lock(binding_id)
+        async with lock:
+            await self._cleanup_generation(binding_id, force=True)
+
+    async def _cleanup_generation(self, binding_id: str, *, force: bool) -> None:
+        """Shared retire/cleanup body; the caller holds the artifact lock.
+
+        ``force`` stays ``False`` for an explicit retire and ``True`` for the
+        delayed maintenance path, where the generation has been retired for
+        the retention window. Only sessions this instance still tracks can be
+        closed; a pre-restart orphan is already covered by the Windows Job
+        Object, so no PID persistence is introduced here.
+        """
+
+        await self.supervisor.close_binding(binding_id, force=force)
+        for key in [key for key in self._requests if key[0] == binding_id]:
+            self._requests.pop(key, None)
+        self.supervisor.discard_binding_proofs(binding_id)
+        root = self._generation_root(binding_id)
+        if root.exists():
+            try:
+                shutil.rmtree(root)
+            except OSError as exc:
+                raise ProviderAdapterError("agy_artifact_cleanup_failed") from exc
 
     async def shutdown(self) -> None:
         self._shutting_down = True

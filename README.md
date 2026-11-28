@@ -86,6 +86,16 @@ Current-turn image, plain-text, WAV, and WebM attachments are staged before send
 
 Provider-generated images are captured from the correlated `generate_image` tool result, verified against the managed generation root, and snapshotted immutably under it as opaque `artifact_ref` entries (bounded metadata only; no paths or raw tool bodies on the wire). Authenticated clients read one snapshot with a single bounded `GET /v2/generations/{binding_id}/artifacts/{artifact_ref}/content`. A capture failure is exported as a bounded failed artifact event; provider tool errors stay provider tool errors, and the bridge never reruns a generation. Retire deletes every snapshot with the generation root, so any client-owned copy must be taken before retire.
 
+## Housekeeping
+
+A generation's `retired` status is durable and irreversible; a failed provider cleanup never rewrites it. The residue left by such a failure (a still-open provider process plus its generation-private root) is reclaimed by one idempotent maintenance scan:
+
+- **Trigger**: one catch-up scan right after the Runtime starts, then one round per host-local maintenance window (Monday 03:00). The window is a shared Runtime constant, not a per-job schedule; both triggers call the same scan.
+- **Selection**: only `retired` generations whose durable `updated_at` is at least 7 days old. `active`, `failed` and `starting` generations are never touched, and age never comes from directory mtimes.
+- **Cleanup**: force-close any provider session this Runtime instance still tracks, drop its in-memory request proofs, then delete the generation-private root. A pre-restart orphan is already covered by the Windows Job Object, so no process IDs are persisted. `EXOCORE_RUNTIME_AGY_WORK_DIR` is user-owned and never deleted.
+- **Failures**: logged as bounded warnings with a stable code (`agy_process_cleanup_failed`, `agy_job_cleanup_failed`, `agy_artifact_cleanup_failed`), isolated per generation, and retried on the next round. Generation rows are never deleted.
+- **Reporting**: each round logs `scanned` / `succeeded` / `failed`. `succeeded` counts idempotent no-ops too, so it is not evidence that directories were removed; check the provider data root for that.
+
 ## Scope limits
 
 This service does not import Django or ExoCore production packages and does not own Endpoint, AgentPreset, Conversation, Message, memory compaction, canonical attachment records or content (it only stages, materializes and retires request-scoped attachment bytes under the generation root), MCP, frontend behavior, or other provider adapters.

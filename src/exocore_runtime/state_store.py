@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -299,6 +300,28 @@ class RuntimeStateStore:
         if row is None:
             raise NotFoundError("generation not found")
         return self._generation_from_row(row)
+
+    def retired_generations_older_than(self, cutoff: datetime) -> list[GenerationRecord]:
+        """Read-only delayed-cleanup candidates; the caller owns the clock.
+
+        ``cutoff`` must be timezone-aware and is projected onto the same UTC
+        text format SQLite's ``CURRENT_TIMESTAMP`` writes. The comparison is
+        inclusive, so a generation retired exactly ``cutoff`` is a candidate.
+        """
+
+        if cutoff.tzinfo is None:
+            raise ValueError("retired generation cutoff must be timezone-aware")
+        cutoff_text = cutoff.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self._read_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM generations
+                WHERE status = 'retired' AND updated_at <= ?
+                ORDER BY updated_at, binding_id
+                """,
+                (cutoff_text,),
+            ).fetchall()
+        return [self._generation_from_row(row) for row in rows]
 
     def retire_generation(self, binding_id: str, reason: str) -> tuple[GenerationRecord, bool]:
         with self._transaction() as connection:

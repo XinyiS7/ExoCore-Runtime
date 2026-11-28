@@ -76,6 +76,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        service.start_maintenance()
         yield
         await service.shutdown()
 

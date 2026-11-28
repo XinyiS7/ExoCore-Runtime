@@ -32,6 +32,7 @@ class DeterministicFakeAdapter:
         self.turn_sends: Counter[tuple[str, str]] = Counter()
         self.cancel_calls: Counter[tuple[str, str]] = Counter()
         self.cancel_cancelled: set[tuple[str, str]] = set()
+        self.cleanup_retired_calls: Counter[str] = Counter()
         self.reclaims: Counter[tuple[str, str]] = Counter()
         self.staged_attachments: dict[tuple[str, str, str], bytes] = {}
         self.attachment_discards: Counter[tuple[str, str]] = Counter()
@@ -44,6 +45,7 @@ class DeterministicFakeAdapter:
         self._cancel_gates: dict[str, asyncio.Event] = {}
         self._cancel_receipts: dict[str, ProviderCancelReceipt] = {}
         self._cancel_failures: set[str] = set()
+        self._cleanup_retired_failures: set[str] = set()
         self._prepare_gates: dict[str, asyncio.Event] = {}
         self._stream_gates: dict[str, asyncio.Event] = {}
         self._send_fences: set[str] = set()
@@ -316,6 +318,20 @@ class DeterministicFakeAdapter:
         self._options.pop(binding_id, None)
         for key in [key for key in self.staged_attachments if key[0] == binding_id]:
             self.staged_attachments.pop(key, None)
+
+    async def cleanup_retired(self, binding_id: str) -> None:
+        self.cleanup_retired_calls[binding_id] += 1
+        if binding_id in self._cleanup_retired_failures:
+            raise ProviderAdapterError("agy_artifact_cleanup_failed")
+        await self.retire(binding_id, "maintenance-cleanup")
+
+    def fail_cleanup_retired(self, binding_id: str) -> None:
+        """Make the next and later maintenance cleanups of this binding fail."""
+
+        self._cleanup_retired_failures.add(binding_id)
+
+    def clear_cleanup_retired_failures(self) -> None:
+        self._cleanup_retired_failures.clear()
 
     async def shutdown(self) -> None:
         self._options.clear()

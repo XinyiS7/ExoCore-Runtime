@@ -147,4 +147,14 @@ class RuntimeProviderAdapter(Protocol):
 
     async def retire(self, binding_id: str, reason: str) -> None: ...
 
+    async def cleanup_retired(self, binding_id: str) -> None:
+        """Idempotently purge one already-retired generation's residue.
+
+        Called only by the maintenance scan for a generation whose durable
+        status is ``retired``. Must close any provider process this instance
+        still tracks, then delete the generation private root; a failure here
+        never rewrites the retired truth and is retried on the next round.
+        """
+        ...
+
     async def shutdown(self) -> None: ...
