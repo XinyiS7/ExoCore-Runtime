@@ -88,6 +88,29 @@ from exocore_runtime.state_store import GenerationRecord
 
 _LOGGER = logging.getLogger(__name__)
 
+_EXTENDED_PATH_PREFIX = "\\\\?\\"
+
+
+def _extended_delete_path(root: Path) -> str:
+    """Deletion path for one already boundary-checked generation root.
+
+    AGY writes artifacts deep enough that a generation-private root can hold
+    entries past MAX_PATH. Deletion walks every entry by full path, so a plain
+    root fails with ``WinError 2/3`` on this host (LongPathsEnabled is off) and
+    the residue never goes away. Only this root is widened to extended-length
+    form; no child path, external ``work_dir`` or junction target gains it.
+
+    A junction inside the root stays a link entry: ``rmtree`` unlinks the
+    junction itself and never follows it into its target.
+    """
+
+    text = str(root)
+    if os.name != "nt" or text.startswith(_EXTENDED_PATH_PREFIX):
+        return text
+    if text.startswith("\\\\"):
+        return _EXTENDED_PATH_PREFIX + "UNC" + text[1:]
+    return _EXTENDED_PATH_PREFIX + text
+
 
 @dataclass(frozen=True)
 class _AgentDeclarationUpgrade:
@@ -474,7 +497,7 @@ class AntigravityAdapter:
         root = self._generation_root(binding_id)
         if root.exists():
             try:
-                shutil.rmtree(root)
+                shutil.rmtree(_extended_delete_path(root))
             except OSError as exc:
                 raise ProviderAdapterError("agy_artifact_cleanup_failed") from exc
 

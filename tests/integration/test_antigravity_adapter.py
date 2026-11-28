@@ -18,6 +18,11 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PNG_BYTES = b"\x89PNG\r\n\x1a\nattachment-pixels"
 JPEG_BYTES = b"\xff\xd8\xffattachment-jpeg"
 
+# A generation root can hold entries past MAX_PATH; the fixture pads until the
+# deepest path crosses it, which is the shape that used to defeat deletion.
+LONG_PATH_COMPONENT = "d" * 40
+EXTENDED_PATH_PREFIX = chr(92) * 2 + "?" + chr(92)
+
 from exocore_runtime.contracts import (
     AttachmentManifest,
     GenerationSpec,
@@ -48,6 +53,15 @@ from exocore_runtime.providers.antigravity.renderer import (
 )
 from exocore_runtime.service import RuntimeService
 from exocore_runtime.state_store import RuntimeStateStore
+
+
+def long_path(path: Path) -> str:
+    """Fixture-side extended-length form; production conversion is separate."""
+
+    text = str(path)
+    if os.name != "nt" or text.startswith(EXTENDED_PATH_PREFIX):
+        return text
+    return EXTENDED_PATH_PREFIX + text
 
 
 async def collect(service, binding_id, request):
@@ -518,6 +532,77 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.generation_root().exists())
         self.assertEqual(adapter.supervisor._sessions, {})
         self.assertEqual(user_file.read_text(encoding="utf-8"), "user-owned")
+
+    async def test_cleanup_retired_reclaims_generation_root_beyond_max_path(self) -> None:
+        work_dir = self.root / "user-work"
+        user_file = work_dir / "keep.txt"
+        work_dir.mkdir()
+        user_file.write_text("user-owned", encoding="utf-8")
+        service, adapter = self.build_service(work_dir=work_dir)
+        await service.ensure_generation(self.binding_id, self.spec)
+
+        deepest = self.generation_root() / "workspace" / "deep"
+        deepest.mkdir(parents=True, exist_ok=True)
+        while len(str(deepest)) <= 265:
+            deepest = deepest / LONG_PATH_COMPONENT
+            os.mkdir(long_path(deepest))
+        artifact = deepest / "long-path-artifact.bin"
+        with open(long_path(artifact), "wb") as handle:
+            handle.write(b"long-path-artifact")
+        self.assertGreater(len(str(artifact)), 260)
+        self.assertTrue(os.path.exists(long_path(artifact)))
+
+        service.store.retire_generation(str(self.binding_id), "retired-before-cleanup")
+        await adapter.cleanup_retired(str(self.binding_id))
+
+        self.assertFalse(self.generation_root().exists())
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "user-owned")
+
+    async def test_cleanup_retired_keeps_the_root_when_process_cleanup_fails(self) -> None:
+        service, adapter = self.build_service()
+        await service.ensure_generation(self.binding_id, self.spec)
+        service.store.retire_generation(str(self.binding_id), "retired-before-cleanup")
+
+        with patch.object(
+            adapter.supervisor,
+            "close_binding",
+            side_effect=ProviderAdapterError("agy_process_cleanup_failed"),
+        ):
+            with self.assertRaises(ProviderAdapterError) as raised:
+                await adapter.cleanup_retired(str(self.binding_id))
+
+        self.assertEqual(raised.exception.code, "agy_process_cleanup_failed")
+        self.assertTrue(self.generation_root().is_dir())
+        self.assertEqual(
+            service.store.get_generation(str(self.binding_id)).status, "retired"
+        )
+
+    @unittest.skipUnless(os.name == "nt", "junctions are Windows-only")
+    async def test_cleanup_retired_removes_a_junction_without_touching_its_target(self) -> None:
+        service, adapter = self.build_service()
+        await service.ensure_generation(self.binding_id, self.spec)
+        external_target = self.root / "external-target"
+        (external_target / "nested").mkdir(parents=True)
+        (external_target / "nested" / "keep.txt").write_text("outside", encoding="utf-8")
+        junction = self.generation_root() / "workspace" / "linked"
+        junction.parent.mkdir(parents=True, exist_ok=True)
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(external_target)],
+            capture_output=True,
+            creationflags=NO_WINDOW,
+        )
+        if created.returncode != 0:
+            self.skipTest(f"junction creation unavailable: {created.stderr[-120:]!r}")
+        self.assertTrue(junction.is_dir())
+
+        service.store.retire_generation(str(self.binding_id), "retired-before-cleanup")
+        await adapter.cleanup_retired(str(self.binding_id))
+
+        self.assertFalse(self.generation_root().exists())
+        self.assertEqual(
+            (external_target / "nested" / "keep.txt").read_text(encoding="utf-8"),
+            "outside",
+        )
 
     async def test_cleanup_retired_after_retire_never_reacquires_the_artifact_lock(self) -> None:
         service, adapter = self.build_service()

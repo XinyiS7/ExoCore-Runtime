@@ -1,5 +1,6 @@
-import json
 import hashlib
+import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -14,6 +15,7 @@ from exocore_runtime.contracts import (
     TurnRequest,
 )
 from exocore_runtime.errors import ProviderAdapterError
+from exocore_runtime.providers.antigravity.adapter import _extended_delete_path
 from exocore_runtime.providers.antigravity.ephemeral_hook import (
     EphemeralMailbox,
     consume_for_hook,
@@ -1060,3 +1062,28 @@ class StaleResultErrorTests(unittest.TestCase):
             [(event.event_type, event.payload) for event in events],
             [("error", {"code": "agy_result_error"})],
         )
+
+
+BS = chr(92)
+EXTENDED = BS * 2 + "?" + BS
+
+
+@unittest.skipUnless(os.name == "nt", "extended-length paths are Windows-only")
+class ExtendedDeletePathTests(unittest.TestCase):
+    """Only the checked generation root is widened for deletion."""
+
+    def test_drive_root_is_widened_exactly_once(self) -> None:
+        root = Path("C:" + BS + "data" + BS + "providers" + BS + "abc")
+        widened = EXTENDED + str(root)
+        self.assertEqual(_extended_delete_path(root), widened)
+        self.assertEqual(_extended_delete_path(Path(widened)), widened)
+
+    def test_unc_root_keeps_its_unc_form(self) -> None:
+        root = Path(BS * 2 + BS.join(["srv", "share", "providers", "abc"]))
+        expected = EXTENDED + "UNC" + BS + BS.join(["srv", "share", "providers", "abc"])
+        self.assertEqual(_extended_delete_path(root), expected)
+
+    def test_posix_paths_stay_plain(self) -> None:
+        root = Path("/var/lib/providers/abc")
+        with patch("exocore_runtime.providers.antigravity.adapter.os.name", "posix"):
+            self.assertEqual(_extended_delete_path(root), str(root))
