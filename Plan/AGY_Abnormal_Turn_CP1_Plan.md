@@ -1,11 +1,11 @@
 # AGY 非正常回合 CP1 — stderr 不打断、result 诚实分类、帧上限 Plan
 
-> **状态：REVISED R1 — 待 Solaire 冻结 review**
+> **状态：REVISED R2 — 待 Solaire 冻结确认**
 > **日期：** 2026-11-28
 > **关联：** XinyiS7/ExoCore#80
 > **调查依据：** `ExoCore/Plan/design/Issue80_AGY_Abnormal_Turn_Investigation.md`（Solaire，ExoCore `45733d02`）
 > **施工仓：** `ExoCore-Runtime`（单仓）
-> **施工方：** 待 Alicia 指派
+> **施工方：** 砚（claude-opus-5-5，Alicia 指派）
 > **范围纪律：** 只改 Runtime 的 AGY 进程监督、NDJSON 终局分类与版本门禁；不改 wire、ExoCore、Desktop、数据库，不改 idle/hard timeout。
 
 ### 修订记录（Solaire review 1）
@@ -19,6 +19,8 @@
 | R5 Gate 可执行性 | ACCEPT | §4 |
 | R6 删除跨仓 update log | ACCEPT | §2.5 |
 | R7 统计修正与调查报告入库 | ACCEPT | §0；调查报告已由 Solaire 提交（ExoCore `45733d02`） |
+
+Solaire review 2：拒绝项被接受；A5 时序、`version_1_5_19` 场景、B4 退役检查补 `_STALE_ERROR_LOG_LIMIT`、§4 重复表头、`ndjson.py` docstring 与 1.4 spec 的 supersede 标注，均已修订。
 
 R2 中拒绝的一项：`max_frame_bytes` 只能通过构造 `AgyProcessConfig` 传入。生产路径固定用默认值，没有对应的环境变量；测试只会注入正值。现实中不存在传入非正值的调用方，因此不加这层校验。
 
@@ -128,10 +130,10 @@ R2 中拒绝的一项：`max_frame_bytes` 只能通过构造 `AgyProcessConfig` 
 §2.2 的正确性依赖 AGY 1.5.13 的修复，所以版本门禁同步收窄，不保留按版本走的兼容分支。
 
 - `process.py` `_preflight`：下限从 `(1, 1, 20)` 改为 `(1, 5, 13)`，上限 `<1.6` 不变；同步改写门禁处的注释。注释需写明：下限由 1.5.13 的 changelog（重试后 result status 改为 `SUCCESS`）决定。
-- `tests/fixtures/fake_agy.py`：默认 `--version` 输出从 `1.1.20` 改为 `1.5.13`；新增 `version_1_5_12` 场景。
+- `tests/fixtures/fake_agy.py`：默认 `--version` 输出从 `1.1.20` 改为 `1.5.13`；新增 `version_1_5_12`、`version_1_5_19` 两个场景。
 - 版本测试（`tests/integration/test_antigravity_adapter.py` 约 1270–1350 行）：
   - 1.2.4、1.3.0、1.3.9、1.5.0、1.5.9 由"接受"改为"拒绝，返回 `agy_version_unsupported`"；
-  - 新增 1.5.12 拒绝、1.5.13 接受（默认场景即覆盖）、1.5.19 接受；
+  - 新增：1.5.12 拒绝；1.5.13 接受（默认场景即覆盖）；1.5.19 接受（`version_1_5_19` 场景，生产版本）；
   - `bad_version`（1.6.0）保持拒绝。
 - 历史 capture fixture（1.2.x / 1.3.0）继续作为 NDJSON 形状证据保留，不随门禁删除。
 
@@ -141,6 +143,8 @@ R2 中拒绝的一项：`max_frame_bytes` 只能通过构造 `AgyProcessConfig` 
   - #78 那条（"EOF, stderr and timeouts remain transport `indeterminate`"）改为：回合中的 stderr 只作诊断，不决定终局；非 `SUCCESS` 的 result 一律 failed；补上帧上限与 `agy_frame_oversize`；
   - Milestone B 那条的兼容信封改为 `>=1.5.13,<1.6`。
 - Runtime `README.md` 第 61 行：兼容信封改为 `>=1.5.13,<1.6`，并补一句下限理由。
+- `providers/antigravity/ndjson.py` 模块 docstring：`>=1.1.20,<1.6` 改为 `>=1.5.13,<1.6`。
+- `Plan/AGY_1_4_Minimal_Acceptance_Spec.md` 头部补一行："历史门禁；版本信封已被 XinyiS7/ExoCore#80 CP1 supersede（`>=1.5.13,<1.6`）。" 不新增 1.4 测试。
 - 不修改 ExoCore 仓的任何文件，包括 update log。
 
 ---
@@ -159,8 +163,6 @@ R2 中拒绝的一项：`max_frame_bytes` 只能通过构造 `AgyProcessConfig` 
 
 测试优先放在现有文件中：`tests/unit/test_ndjson_attempt_errors.py`、`tests/unit/test_antigravity_components.py`、`tests/integration/test_v2_antigravity_runtime.py`、`tests/integration/test_antigravity_adapter.py`、`tests/unit/test_failure_diagnostics.py`。需要的 fake 场景加到 `tests/fixtures/fake_agy.py`。
 
-| Gate | 场景 | 期望 |
-|---|---|---|
 stdout 与 stderr 由两个 pump 并发读取，到达顺序不确定。凡是断言"stderr 先到"的 Gate，fake AGY 必须在 stderr 写出并 flush 之后，再等 Runtime 侧的握手信号（release 文件或 barrier）才写下一帧 stdout；测试同时用诊断或日志证明 stderr 确实已被观察到。禁止用 sleep 排序。
 
 | Gate | 场景 | 期望 |
@@ -169,12 +171,12 @@ stdout 与 stderr 由两个 pump 并发读取，到达顺序不确定。凡是�
 | A2 | `error_message` step → stderr 配额文案 →（握手）→ `result:ERROR` | failed `agy_result_error`；诊断含 `stderr_lines` 与 `result_record` |
 | A3 | stderr →（握手）→ stdout EOF | `agy_unexpected_eof` / indeterminate；诊断 `stderr_lines` 含该行（固定 §5 G1 的现状） |
 | A4 | 测试显式把 `result_settle_seconds` 放大（如 2s），`result:SUCCESS` 后在 settle 窗口内写 stderr | 终局仍为 done；`agy_info.stderr_lines` 含该行 |
-| A5 | fake AGY 在第一回合 result 之后、等待 release 握手时写 stderr；测试确认该行已入队后再发第二回合 | 第二回合正常执行；同场景改为写一行 stdout 时，仍为 `agy_unsolicited_output` |
+| A5 | 严格按以下顺序：① 第一回合 collect 完成（terminal 已产出，即 settle 窗口已结束）→ ② 测试发 release → ③ fake 此时才写一行 stderr，并保持进程存活 → ④ 测试确认 `("stderr", line)` 已进入 `session.queue` → ⑤ 发第二回合。stdout 子用例按同一序列，第 ③ 步改为写一行 stdout | stderr 子用例：第二回合正常执行（同 PID）。stdout 子用例：第二回合得到 `agy_unsolicited_output` |
 | A6 | 一回合写 25 行 stderr 后 `result:SUCCESS` | `stderr_lines` 恰好 20 行，`stderr_dropped == 5`；`[agy-stderr]` WARNING 恰好 1 条 |
 | B1 | content_delta 正文 → `result:ERROR`，回合内无任何 error step（由现有"stale error → done"用例改写） | 先产出 content_delta 事件，终局 failed `agy_result_error`；诊断错误码为 `agy_result_error` |
 | B2 | `agent_response/ERROR` → 重试正文 → `result:SUCCESS` | done（现有用例保持绿） |
 | B3 | `result.status` 依次为 `CANCELED`、`INTERRUPTED`、`INVALID`、`WAITING`、`RUNNING`，均带正文（subTest 参数化） | 全部 failed `agy_result_error` |
-| B4 | 退役检查 | `grep -rn "ignored_result_error\|agy_result_error_ignored\|latest_answer_attempt_viable" src tests` 零命中（`__pycache__` 除外）。现有断言（`test_v2_antigravity_runtime.py:548`、`test_antigravity_components.py:1034`、`test_ndjson_attempt_errors.py:102`、`test_failure_diagnostics.py` 中的相关断言）在交接中逐条列出：改写为 B1，或说明退役原因 |
+| B4 | 退役检查 | `grep -rn "ignored_result_error\|agy_result_error_ignored\|latest_answer_attempt_viable\|_STALE_ERROR_LOG_LIMIT" src tests` 四项全部零命中（`__pycache__` 除外）。现有断言（`test_v2_antigravity_runtime.py:548`、`test_antigravity_components.py:1034`、`test_ndjson_attempt_errors.py:102`、`test_failure_diagnostics.py` 中的相关断言）在交接中逐条列出：改写为 B1，或说明退役原因 |
 | C1 | 默认上限下，单行 tool `DONE` 帧约 200 KiB（`tool_info.output` 为大字段） | 正常解析为 lifecycle，回合 done |
 | C2 | 注入 `max_frame_bytes=4096`，回合中 stdout 写一行 ≥8 KiB；另一子用例改为 stderr 写一行 ≥8 KiB | 两者都是 `agy_frame_oversize` / indeterminate，**不是** `agy_unexpected_eof`；诊断记 `oversize: true` 且无内容；oversize 之后同一流不再出现 EOF 标记 |
 | C3 | fresh generation，注入 `max_frame_bytes=256`，init 帧超限 | `agy_frame_oversize`，generation 致命（不是 `agy_init_eof`） |
