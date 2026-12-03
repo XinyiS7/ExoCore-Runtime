@@ -267,7 +267,6 @@ class AttachmentContractTests(unittest.TestCase):
                 "heartbeat_policy",
                 "use_skill",
                 "trace_self",
-                "send_voice_msg",
                 "wezterm_bridge",
                 "add_to_collection",
                 "browse_collection",
@@ -278,7 +277,7 @@ class AttachmentContractTests(unittest.TestCase):
                 "lifeup_raw",
             ),
         )
-        self.assertEqual(len(manifest), 18)
+        self.assertEqual(len(manifest), 17)
         self.assertEqual(
             tuple(tool.name for tool in manifest if tool.eager),
             (
@@ -287,7 +286,6 @@ class AttachmentContractTests(unittest.TestCase):
                 "chronicle",
                 "memory_search",
                 "private_log",
-                "send_voice_msg",
             ),
         )
         self.assertEqual(
@@ -324,7 +322,7 @@ class AttachmentContractTests(unittest.TestCase):
         )
         self.assertEqual(
             runtime_mcp_manifest_sha256(manifest),
-            "ef31891652a605b9a053dd68402ac4365f0068acfb94298e4405dff93ca4574a",
+            "59326a0cea6d81b86c068840c55333e8d1f5a30ec12e1184758bb7ccbb7df1cb",
         )
 
     def test_manifest_is_identity_metadata_only(self):

@@ -29,8 +29,8 @@ UNICODE_DELTA_REQUEST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 # WARNING: the two full-request hashes embed the shared manifest fixture rows
 # below, so a manifest fixture change regenerates them in the same lockstep
 # checkpoint (the delta-fingerprint vector covers the delta payload only).
-EMPTY_DELTA_SHA256 = "7b637c1fbeb3d2b594c948bc63ccda0c0c5e355854459462b6a5e0dea944a972"
-UNICODE_DELTA_SHA256 = "8295c6b9cd71e5abef1d53f6365174d3abd1f2f610c7b6bf2651a354804c5b09"
+EMPTY_DELTA_SHA256 = "b0902352edb19f02421bbe878535263dee11483866ec45a12eb25280fb0fb9fc"
+UNICODE_DELTA_SHA256 = "8c447b97f6966c76cdc9b656ae57cde5ea7aee6e780ed4fc61db85f5db60ecb1"
 DELTA_FINGERPRINT_SHA256 = "58c79aea31d3db029fbe7dd5f322f6d44f97175d50e2296f245106000812729a"
 _RUNTIME_MCP_TOOLS = tuple(
     json.loads(
