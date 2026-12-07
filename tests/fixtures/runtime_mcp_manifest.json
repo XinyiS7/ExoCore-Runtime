@@ -13,7 +13,7 @@
   {"name": "browse_collection", "eager": false, "max_call_seconds": null},
   {"name": "use_collection_item", "eager": false, "max_call_seconds": null},
   {"name": "schedule", "eager": false, "max_call_seconds": null},
-  {"name": "lifeup_checker", "eager": false, "max_call_seconds": null},
-  {"name": "lifeup_gift", "eager": false, "max_call_seconds": null},
-  {"name": "lifeup_raw", "eager": false, "max_call_seconds": null}
+  {"name": "lifeup_checker", "eager": true, "max_call_seconds": null},
+  {"name": "lifeup_gift", "eager": true, "max_call_seconds": null},
+  {"name": "lifeup_raw", "eager": true, "max_call_seconds": null}
 ]

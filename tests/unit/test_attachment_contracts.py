@@ -286,6 +286,9 @@ class AttachmentContractTests(unittest.TestCase):
                 "chronicle",
                 "memory_search",
                 "private_log",
+                "lifeup_checker",
+                "lifeup_gift",
+                "lifeup_raw",
             ),
         )
         self.assertEqual(
@@ -310,19 +313,19 @@ class AttachmentContractTests(unittest.TestCase):
         )
         self.assertEqual(
             manifest[-3].model_dump(mode="json"),
-            {"name": "lifeup_checker", "eager": False, "max_call_seconds": None},
+            {"name": "lifeup_checker", "eager": True, "max_call_seconds": None},
         )
         self.assertEqual(
             manifest[-2].model_dump(mode="json"),
-            {"name": "lifeup_gift", "eager": False, "max_call_seconds": None},
+            {"name": "lifeup_gift", "eager": True, "max_call_seconds": None},
         )
         self.assertEqual(
             manifest[-1].model_dump(mode="json"),
-            {"name": "lifeup_raw", "eager": False, "max_call_seconds": None},
+            {"name": "lifeup_raw", "eager": True, "max_call_seconds": None},
         )
         self.assertEqual(
             runtime_mcp_manifest_sha256(manifest),
-            "59326a0cea6d81b86c068840c55333e8d1f5a30ec12e1184758bb7ccbb7df1cb",
+            "f3503d2cfb61d68e0f2c554ba363be35bf97d289e3d062503e91b5a6afa991c7",
         )
 
     def test_manifest_is_identity_metadata_only(self):
