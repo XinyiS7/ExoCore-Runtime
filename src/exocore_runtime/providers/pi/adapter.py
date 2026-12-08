@@ -1,4 +1,26 @@
-"""Pi Runtime Provider Adapter over isolated `pi --mode rpc` and generation-private artifacts (Issue #153)."""
+"""Pi Runtime Provider Adapter over isolated `pi --mode rpc` and generation-private artifacts (Issue #153).
+
+改动指南（Change Guide）:
+- 隔离与零全局污染：Pi 进程始终以 `--mode rpc --offline --no-extensions --no-mcp
+  --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve`
+  启动，仅通过白名单 `-e` 挂载 `exocore_extension.ts` / `builtin:tool-search` /
+  已配置扩展；严禁调用会写 `~/.pi/agent/settings.json` 的 RPC 命令（改走启动参数与
+  `session_before_compact` 取消），切模型/档位走 `PiProcessSupervisor.ensure()` 重启恢复。
+- Provider-Neutral Tool Policy 与 Durable Recovery：所有 Pi generation 必带 non-null
+  `RuntimeToolPolicy`，经 `CanonicalControlStore` 原子落盘 `<gen_root>/control/tool_policy.json`
+  并纳入 `GenerationIdentity.tool_policy_sha256` 双向校验；每次 `prepare_turn` 前校验并自愈
+  `<gen_root>/permissions.json`，缺损或篡改一律 `fatal_generation=True` fail-closed。
+- 逻辑别名与每轮只读根：`standard` 模式下 `exocore_extension.ts` + `exocore_policy_gate.ts`
+  仅接受小写逻辑别名（`personal/`、`agora/`、有效 `project/`、`turn_attachments/`、
+  `turn_inspections/`），禁用 `bash`/`edit`/`write` 覆盖，仅允许 `agora/` 新建与 `append`；
+  `<gen_root>/active_turn_ro_roots.json` 每次 `prepare_turn` 从空状态 exact-write，绝不跨轮合并。
+- 终态认证与清理边界：以 `agent_settled` + `EphemeralMailbox.validate_receipt()` 认证终态；
+  已认证的 `done`/`error` 必先持久化发布，mailbox 清理 OSError 仅记 residue 并在下轮 `prepare_turn`
+  重试，绝不覆盖已认证终态。
+- 扩展新 Pi 模型/provider：需先通过 `pi auth check` 与 `get_available_models` 双 Gate 实证，
+  再登记 ExoCore `ModelEntry` 与 `engines/pi_execution_map.py`，不可用时 fail-closed 不回落。
+- 测试：`tests/unit/test_tool_policy_and_pi_contracts.py`、`tests/integration/test_pi_adapter.py`。
+"""
 
 from __future__ import annotations
 
