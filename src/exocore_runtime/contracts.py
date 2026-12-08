@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import re
 from typing import Any, Literal
 from uuid import UUID
@@ -68,9 +69,69 @@ GENERATED_ARTIFACT_MIME_TYPES = frozenset(
 GENERATED_ARTIFACT_ERROR_CODE_PATTERN = r"^[a-z][a-z0-9_]{0,49}$"
 
 
+EffortLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+RuntimeKind = Literal["fake", "antigravity", "pi"]
+
+
+class PathAliasRoot(StrictContract):
+    """One ExoCore-owned logical path alias bound to an absolute host root."""
+
+    alias: Literal["personal", "agora", "project"]
+    root: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("root")
+    @classmethod
+    def validate_absolute_root(cls, value: str) -> str:
+        if any(ord(ch) < 32 or ch == "\x7f" for ch in value):
+            raise ValueError("path alias root cannot contain control characters")
+        parsed = Path(value)
+        if not parsed.is_absolute():
+            raise ValueError("path alias root must be an absolute path")
+        if ".." in parsed.parts:
+            raise ValueError("path alias root cannot contain parent traversal segments")
+        return value
+
+
+class RuntimeToolPolicy(StrictContract):
+    """Provider-neutral tier and filesystem boundary policy (AGY & Pi)."""
+
+    agent_type: Literal["g045", "standard"]
+    read_roots: tuple[PathAliasRoot, ...] = ()
+    write_roots: tuple[PathAliasRoot, ...] = ()
+    allow_bash: StrictBool = False
+    allow_edit: StrictBool = False
+    allow_write_overwrite: StrictBool = False
+    allow_append: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_tier_invariants(self) -> "RuntimeToolPolicy":
+        read_aliases = [entry.alias for entry in self.read_roots]
+        if len(read_aliases) != len(set(read_aliases)):
+            raise ValueError("read_roots aliases must be unique")
+        write_aliases = [entry.alias for entry in self.write_roots]
+        if len(write_aliases) != len(set(write_aliases)):
+            raise ValueError("write_roots aliases must be unique")
+        if self.agent_type == "standard":
+            if self.allow_bash:
+                raise ValueError("standard tier cannot enable bash")
+            if self.allow_edit:
+                raise ValueError("standard tier cannot enable edit")
+            if self.allow_write_overwrite:
+                raise ValueError("standard tier cannot enable write overwrite")
+            if any(alias != "agora" for alias in write_aliases):
+                raise ValueError("standard tier write_roots may only contain 'agora'")
+            if not read_aliases or not any(
+                alias in {"personal", "agora"} for alias in read_aliases
+            ):
+                raise ValueError(
+                    "standard tier requires non-empty read_roots containing personal or agora"
+                )
+        return self
+
+
 class GenerationSpec(StrictContract):
     schema_version: Literal["v2"] = "v2"
-    runtime_kind: Literal["fake", "antigravity"] = "fake"
+    runtime_kind: RuntimeKind = "fake"
     bootstrap_fingerprint: str = Field(min_length=1, max_length=256)
     system_instructions: str = Field(
         min_length=1,
@@ -86,6 +147,10 @@ class GenerationSpec(StrictContract):
         max_length=PROJECT_RULES_MAX_CHARS,
         repr=False,
     )
+    # Provider-neutral tier/path policy. ``None`` preserves byte-identical
+    # legacy identity hashes for AGY g045 generations; all standard generations
+    # and all Pi generations carry an explicit policy.
+    tool_policy: RuntimeToolPolicy | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def validate_system_instructions(self) -> "GenerationSpec":
@@ -96,13 +161,16 @@ class GenerationSpec(StrictContract):
 
 class GenerationIdentity(StrictContract):
     schema_version: Literal["v2"] = "v2"
-    runtime_kind: Literal["fake", "antigravity"]
+    runtime_kind: RuntimeKind
     bootstrap_fingerprint: str
     system_instructions_sha256: str
     # CP2-compatible: a rules-absent generation carries no digest at all, so a
     # pre-CP3 (rules-free) identity recomputes byte-identically. Present-empty
     # and present-content generations carry their digest.
     project_rules_sha256: str | None = None
+    # None omits the key from the canonical hash payload (legacy AGY g045);
+    # present values must be 64-char lowercase hex SHA-256 of canonical JSON.
+    tool_policy_sha256: str | None = None
 
 
 def system_instructions_sha256(system_instructions: str) -> str:
@@ -140,6 +208,29 @@ def canonical_turn_request_hash(request: TurnRequest) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def tool_policy_canonical_json(tool_policy: RuntimeToolPolicy) -> str:
+    """Canonical UTF-8 JSON representation shared across ExoCore and Runtime."""
+
+    return json.dumps(
+        tool_policy.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def tool_policy_identity_digest(
+    tool_policy: RuntimeToolPolicy | None,
+) -> str | None:
+    """Identity projection of tool policy: ``None`` omits the axis (legacy hash)."""
+
+    if tool_policy is None:
+        return None
+    return hashlib.sha256(
+        tool_policy_canonical_json(tool_policy).encode("utf-8")
+    ).hexdigest()
+
+
 def generation_identity(spec: GenerationSpec) -> str:
     return generation_identity_parts(
         runtime_kind=spec.runtime_kind,
@@ -148,6 +239,7 @@ def generation_identity(spec: GenerationSpec) -> str:
             spec.system_instructions
         ),
         project_rules_digest=project_rules_identity_digest(spec.project_rules),
+        tool_policy_digest=tool_policy_identity_digest(spec.tool_policy),
     )
 
 
@@ -196,17 +288,18 @@ def generation_identity_parts(
     bootstrap_fingerprint: str,
     system_instructions_digest: str,
     project_rules_digest: str | None = None,
+    tool_policy_digest: str | None = None,
 ) -> str:
     """Recompute a generation identity from durable parts (recovery path).
 
-    The project-rules digest is omitted from the canonical payload when the
-    generation has no rules (legacy/CP2 shape). Present rules always contribute
-    their digest, so absent != present-empty stays true in both directions.
+    The project-rules digest and tool-policy digest are omitted from the
+    canonical payload when absent (legacy shape). Present values always
+    contribute their digest.
     """
 
     payload: dict[str, Any] = {
         # The identity payload is written literally (not from the contract dump)
-        # so a rules-free generation hashes exactly like it did before CP3.
+        # so a rules-free, policy-free generation hashes byte-identically to legacy.
         "schema_version": "v2",
         "runtime_kind": runtime_kind,
         "bootstrap_fingerprint": bootstrap_fingerprint,
@@ -214,6 +307,8 @@ def generation_identity_parts(
     }
     if project_rules_digest is not None:
         payload["project_rules_sha256"] = project_rules_digest
+    if tool_policy_digest is not None:
+        payload["tool_policy_sha256"] = tool_policy_digest
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -342,7 +437,7 @@ class TurnRequest(StrictContract):
 
 class ProcessExecutionOptions(StrictContract):
     provider_model_slug: str = Field(min_length=1, max_length=200)
-    effort: Literal["low", "medium", "high", "xhigh"]
+    effort: EffortLevel
     sandbox: StrictBool = True
     security_policy_revision: str = Field(min_length=1, max_length=100)
     profile_mode: Literal["generation_private"] = "generation_private"
@@ -354,7 +449,7 @@ class ProcessExecutionOptions(StrictContract):
 
 class EffectiveResolution(StrictContract):
     provider_model_slug: str
-    effort: Literal["low", "medium", "high", "xhigh"]
+    effort: EffortLevel
     resolver_policy_revision: str
     process_options: ProcessExecutionOptions
 
@@ -511,7 +606,7 @@ class RetireResult(StrictContract):
 class ProviderGeneration(StrictContract):
     provider_session_id: str = Field(repr=False)
     observed_model: str
-    observed_effort: Literal["low", "medium", "high", "xhigh"]
+    observed_effort: EffortLevel
 
 
 class ProviderEvent(StrictContract):

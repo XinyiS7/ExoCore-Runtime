@@ -174,7 +174,7 @@ class RuntimeService:
         binding = str(binding_id)
         payload_hash = self._request_hash(request)
         generation = self.store.get_generation(binding)
-        self._provider_for_kind(generation.runtime_kind)
+        provider = self._provider_for_kind(generation.runtime_kind)
         existing = self.store.get_request(binding, str(request.request_id))
         if existing is not None:
             if existing.payload_hash != payload_hash:
@@ -185,6 +185,9 @@ class RuntimeService:
         if generation.status not in {"starting", "active"}:
             raise ConflictError("generation is not executable")
         self._validate_bootstrap_state(generation.bootstrap_sent, request)
+        validator = getattr(provider, "validate_turn_request", None)
+        if validator is not None:
+            validator(request)
 
     async def stage_attachment(
         self,

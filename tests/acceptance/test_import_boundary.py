@@ -41,6 +41,7 @@ class ImportBoundaryTests(unittest.TestCase):
             {
                 "providers/antigravity/adapter.py",
                 "providers/antigravity/process.py",
+                "providers/pi/process.py",
             },
         )
 

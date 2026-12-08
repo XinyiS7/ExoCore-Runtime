@@ -138,6 +138,8 @@ class CapabilityPolicyTests(unittest.TestCase):
                 # CP3 (B-prime): project rules travel as their own frozen field
                 # and are never concatenated into the system instructions.
                 "project_rules",
+                # Issue #153: provider-neutral tier & filesystem boundary policy.
+                "tool_policy",
             },
         )
         forbidden = {

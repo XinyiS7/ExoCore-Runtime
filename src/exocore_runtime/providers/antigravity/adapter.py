@@ -33,6 +33,7 @@ from exocore_runtime.contracts import (
     ProcessExecutionOptions,
     ProviderEvent,
     RuntimeMcpTool,
+    RuntimeToolPolicy,
     ProviderGeneration,
     TurnRequest,
     generation_identity,
@@ -41,12 +42,14 @@ from exocore_runtime.contracts import (
     project_rules_identity_digest,
     runtime_mcp_manifest_sha256,
     system_instructions_sha256,
+    tool_policy_canonical_json,
+    tool_policy_identity_digest,
 )
 from exocore_runtime.errors import (
     GeneratedArtifactUnavailableError,
     ProviderAdapterError,
 )
-from exocore_runtime.providers.antigravity.attachments import AttachmentStore
+from exocore_runtime.providers.attachments import AttachmentStore
 from exocore_runtime.providers.antigravity.generated_artifacts import (
     ArtifactIngestionError,
     GeneratedArtifactStore,
@@ -57,13 +60,14 @@ from exocore_runtime.providers.antigravity.capabilities import (
     SECURITY_POLICY_REVISION,
     resolve_execution,
 )
-from exocore_runtime.providers.antigravity.control import (
+from exocore_runtime.providers.control import (
     PROJECT_RULES_ARTIFACT,
     RESERVED_CONTROL_ARTIFACTS,
+    TOOL_POLICY_CANONICAL_NAME,
     CanonicalControlStore,
     ReservedControlArtifact,
 )
-from exocore_runtime.providers.antigravity.ephemeral_hook import EphemeralMailbox
+from exocore_runtime.providers.ephemeral_mailbox import EphemeralMailbox
 from exocore_runtime.providers.antigravity.process import (
     AgyProcessSupervisor,
     GenerationLayout,
@@ -74,6 +78,8 @@ from exocore_runtime.providers.antigravity.renderer import (
     DENY_POLICY,
     LEGACY_AGENT_DECLARATIONS,
     MCP_SERVER_NAME,
+    STANDARD_AGY_DENY_POLICY,
+    agy_tools_for_agent_type,
     extract_rendered_system_instructions,
     generation_agent_name,
     render_agent_markdown,
@@ -691,14 +697,16 @@ class AntigravityAdapter:
         root = self._generation_root(binding_id)
         metadata_path = root / "generation.json"
         agent_name = generation_agent_name(binding_id)
+        agent_type = spec.tool_policy.agent_type if spec.tool_policy is not None else None
         agent_markdown = render_agent_markdown(
             agent_name,
             spec.system_instructions,
             spec.project_rules,
+            agent_type=agent_type,
         )
         agent_hash = hashlib.sha256(agent_markdown.encode("utf-8")).hexdigest()
         identity_hash = generation_identity(spec)
-        expected = {
+        expected: dict[str, object] = {
             "schema_version": "v2",
             "binding_id": binding_id,
             "runtime_kind": "antigravity",
@@ -711,10 +719,14 @@ class AntigravityAdapter:
             "identity_hash": identity_hash,
             "agent_markdown_sha256": agent_hash,
             "project_rules_present": spec.project_rules is not None,
+            "tool_policy_present": spec.tool_policy is not None,
         }
         rules_digest = project_rules_identity_digest(spec.project_rules)
         if rules_digest is not None:
             expected["project_rules_sha256"] = rules_digest
+        policy_digest = tool_policy_identity_digest(spec.tool_policy)
+        if policy_digest is not None:
+            expected["tool_policy_sha256"] = policy_digest
         if metadata_path.exists():
             metadata, _rules_normalized = self._normalized_legacy_rules_metadata(
                 root,
@@ -727,25 +739,53 @@ class AntigravityAdapter:
                 ),
                 expected_identity_hash=identity_hash,
             )
-            upgrade = self._normalize_staged_legacy_declaration(
+            metadata, _policy_normalized = self._normalized_legacy_tool_policy_metadata(
                 root,
                 metadata,
-                expected,
-                spec=spec,
-                agent_name=agent_name,
+                binding_id=binding_id,
+                runtime_kind="antigravity",
+                bootstrap_fingerprint=spec.bootstrap_fingerprint,
+                system_instructions_digest=system_instructions_sha256(
+                    spec.system_instructions
+                ),
+                expected_identity_hash=identity_hash,
             )
-            if any(metadata.get(key) != value for key, value in expected.items()):
+            upgrade = (
+                self._normalize_staged_legacy_declaration(
+                    root,
+                    metadata,
+                    expected,
+                    spec=spec,
+                    agent_name=agent_name,
+                )
+                if agent_type in (None, "g045")
+                else None
+            )
+            if (
+                any(metadata.get(key) != value for key, value in expected.items())
+                or (
+                    policy_digest is None
+                    and metadata.get("tool_policy_sha256") is not None
+                )
+            ):
                 raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
         else:
             metadata = {**expected, "provider_session_id": None}
             upgrade = None
-        self._restore_security_artifacts(root, metadata, agent_markdown, None)
+        self._restore_security_artifacts(
+            root, metadata, agent_markdown, None, tool_policy=spec.tool_policy
+        )
         if spec.project_rules is not None:
             # The canonical body is the only durable store of the rules; the
             # workspace mirror is healed from it on every prepare.
             CanonicalControlStore(root).write_canonical(
                 PROJECT_RULES_ARTIFACT.canonical_name,
                 spec.project_rules,
+            )
+        if spec.tool_policy is not None:
+            CanonicalControlStore(root).write_canonical(
+                TOOL_POLICY_CANONICAL_NAME,
+                tool_policy_canonical_json(spec.tool_policy),
             )
         self._atomic_write_json(metadata_path, metadata)
         if upgrade is not None:
@@ -762,12 +802,12 @@ class AntigravityAdapter:
         """Authenticate the generation's artifacts, then commit its upgrades.
 
         Authentication is pure: the metadata record, the provider session, the
-        declaration and the rules axis are all proven before the first write,
-        so a fatal leaves ``generation.json`` and ``agent.md`` byte-unchanged and
-        no upgrade can be persisted on a state that the final verification would
-        reject. The final ``_verify_security_artifacts`` remains the authority;
-        the early checks are its authentication inputs, evaluated ahead of the
-        commit phase.
+        declaration, the rules axis and the tool_policy axis are all proven
+        before the first write, so a fatal leaves ``generation.json`` and
+        ``agent.md`` byte-unchanged and no upgrade can be persisted on a state
+        that the final verification would reject. The final
+        ``_verify_security_artifacts`` remains the authority; the early checks
+        are its authentication inputs, evaluated ahead of the commit phase.
         """
 
         self._validate_process_options(options)
@@ -784,9 +824,19 @@ class AntigravityAdapter:
                 system_instructions_digest=generation.system_instructions_sha256,
                 expected_identity_hash=generation.identity_hash,
             )
+            metadata, policy_normalized = self._normalized_legacy_tool_policy_metadata(
+                root,
+                metadata,
+                binding_id=generation.binding_id,
+                runtime_kind=generation.runtime_kind,
+                bootstrap_fingerprint=generation.bootstrap_fingerprint,
+                system_instructions_digest=generation.system_instructions_sha256,
+                expected_identity_hash=generation.identity_hash,
+            )
         else:
             metadata = self._rebuild_missing_metadata(root, generation)
             rules_normalized = False
+            policy_normalized = False
         self._require_matching_identity_fields(generation, metadata)
         artifact_session = metadata.get("provider_session_id")
         if artifact_session is not None and not isinstance(artifact_session, str):
@@ -797,7 +847,10 @@ class AntigravityAdapter:
             and artifact_session != generation.provider_session_id
         ):
             raise ProviderAdapterError("agy_artifact_session_conflict", fatal_generation=True)
-        agent_markdown, upgrade = self._resolve_agent_markdown(root, metadata, generation)
+        tool_policy = self._canonical_tool_policy(root, metadata)
+        agent_markdown, upgrade = self._resolve_agent_markdown(
+            root, metadata, generation, tool_policy=tool_policy
+        )
         self._require_authenticated_rules_identity(root, generation, metadata)
         backfill_session = (
             artifact_session is None and generation.provider_session_id is not None
@@ -806,17 +859,23 @@ class AntigravityAdapter:
             metadata["provider_session_id"] = generation.provider_session_id
         if upgrade is not None:
             metadata["agent_markdown_sha256"] = upgrade.current_hash
-        if rules_normalized or backfill_session or upgrade is not None:
+        if rules_normalized or policy_normalized or backfill_session or upgrade is not None:
             self._atomic_write_json(metadata_path, metadata)
-        self._restore_security_artifacts(root, metadata, agent_markdown, mcp_manifest)
+        self._restore_security_artifacts(
+            root, metadata, agent_markdown, mcp_manifest, tool_policy=tool_policy
+        )
         self._restore_reserved_control_artifacts(root, metadata)
-        self._verify_security_artifacts(root, generation, metadata, mcp_manifest)
+        self._verify_security_artifacts(
+            root, generation, metadata, mcp_manifest, tool_policy=tool_policy
+        )
         if upgrade is not None:
             # Only after the declaration, its recorded hash and the final
             # security-artifact verification have all converged is the upgrade
             # allowed to be reported as successful.
             self._log_declaration_upgrade(generation.binding_id, upgrade)
-        return self._layout_from_metadata(root, metadata, options, mcp_manifest)
+        return self._layout_from_metadata(
+            root, metadata, options, mcp_manifest, tool_policy=tool_policy
+        )
 
     def _rebuild_missing_metadata(
         self,
@@ -827,20 +886,25 @@ class AntigravityAdapter:
         agent_path = (
             root / "profile" / ".gemini" / "config" / "agents" / agent_name / "agent.md"
         )
-        # The canonical backing is the durable project-rules store; a genuinely
-        # absent file means the generation was created without rules. Recovery
-        # then recomputes the generation identity from the durable record fields
-        # plus that presence/content and fails closed on any mismatch.
+        # The canonical backing is the durable store for project_rules and
+        # tool_policy; genuinely absent files mean the generation was created
+        # without them. Recovery recomputes the generation identity from the
+        # durable record fields plus those canonical artifacts and fails closed
+        # on any mismatch, missing backing, or tampering.
         project_rules = CanonicalControlStore(root).read_canonical_if_present(
             PROJECT_RULES_ARTIFACT.canonical_name
         )
         rules_digest = project_rules_identity_digest(project_rules)
+        tool_policy = self._read_canonical_tool_policy_if_present(root)
+        policy_digest = tool_policy_identity_digest(tool_policy)
+        agent_type = tool_policy.agent_type if tool_policy is not None else None
         try:
             agent_markdown = agent_path.read_text(encoding="utf-8")
             rendered = extract_rendered_system_instructions(
                 agent_name,
                 agent_markdown,
                 project_rules=project_rules,
+                agent_type=agent_type,
             )
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise ProviderAdapterError("agy_generation_artifact_missing", fatal_generation=True) from exc
@@ -852,11 +916,12 @@ class AntigravityAdapter:
                 bootstrap_fingerprint=generation.bootstrap_fingerprint,
                 system_instructions_digest=generation.system_instructions_sha256,
                 project_rules_digest=rules_digest,
+                tool_policy_digest=policy_digest,
             )
             != generation.identity_hash
         ):
             raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
-        metadata = {
+        metadata: dict[str, object] = {
             "schema_version": "v2",
             "binding_id": generation.binding_id,
             "runtime_kind": generation.runtime_kind,
@@ -872,12 +937,61 @@ class AntigravityAdapter:
                 agent_markdown.encode("utf-8")
             ).hexdigest(),
             "project_rules_present": project_rules is not None,
+            "tool_policy_present": tool_policy is not None,
             "provider_session_id": generation.provider_session_id,
         }
         if rules_digest is not None:
             metadata["project_rules_sha256"] = rules_digest
+        if policy_digest is not None:
+            metadata["tool_policy_sha256"] = policy_digest
         self._atomic_write_json(root / "generation.json", metadata)
         return metadata
+
+    def _normalized_legacy_tool_policy_metadata(
+        self,
+        root: Path,
+        metadata: dict[str, object],
+        *,
+        binding_id: str,
+        runtime_kind: str,
+        bootstrap_fingerprint: str,
+        system_instructions_digest: str,
+        expected_identity_hash: str,
+    ) -> tuple[dict[str, object], bool]:
+        """Compute the pre-#153 (policy-absent) metadata upgrade without writing it.
+
+        Only a legacy AGY generation carrying neither ``tool_policy_present``
+        nor ``tool_policy_sha256``, with no ``control/tool_policy.json`` on disk
+        and a durable identity matching ``tool_policy_digest=None``, is
+        normalized to ``tool_policy_present=False``. Everything else fails closed.
+        """
+
+        if "tool_policy_present" in metadata or "tool_policy_sha256" in metadata:
+            return metadata, False
+        project_rules = self._canonical_project_rules(root, metadata)
+        legacy_identity = generation_identity_parts(
+            runtime_kind=runtime_kind,
+            bootstrap_fingerprint=bootstrap_fingerprint,
+            system_instructions_digest=system_instructions_digest,
+            project_rules_digest=project_rules_identity_digest(project_rules),
+            tool_policy_digest=None,
+        )
+        has_canonical_policy = (
+            CanonicalControlStore(root).read_canonical_if_present(
+                TOOL_POLICY_CANONICAL_NAME
+            )
+            is not None
+        )
+        if (
+            legacy_identity != expected_identity_hash
+            or metadata.get("identity_hash") != expected_identity_hash
+            or metadata.get("binding_id") != binding_id
+            or has_canonical_policy
+        ):
+            raise ProviderAdapterError(
+                "agy_generation_artifact_invalid", fatal_generation=True
+            )
+        return {**metadata, "tool_policy_present": False}, True
 
     def _normalized_legacy_rules_metadata(
         self,
@@ -933,6 +1047,8 @@ class AntigravityAdapter:
         root: Path,
         metadata: dict[str, object],
         generation: GenerationRecord,
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
     ) -> tuple[str, _AgentDeclarationUpgrade | None]:
         """Return this generation's declaration, upgrading a known legacy shape.
 
@@ -948,12 +1064,14 @@ class AntigravityAdapter:
         agent_name = str(metadata.get("agent_name", ""))
         path = root / "profile" / ".gemini" / "config" / "agents" / agent_name / "agent.md"
         project_rules = self._canonical_project_rules(root, metadata)
+        agent_type = tool_policy.agent_type if tool_policy is not None else None
+        expected_tools = agy_tools_for_agent_type(agent_type)
         try:
             raw = path.read_bytes()
             content = raw.decode("utf-8", errors="strict")
         except (OSError, UnicodeDecodeError) as exc:
             raise ProviderAdapterError("agy_custom_agent_invalid", fatal_generation=True) from exc
-        current = self._declaration_instructions(content, agent_name, AGENT_TOOLS, project_rules)
+        current = self._declaration_instructions(content, agent_name, expected_tools, project_rules)
         # The trailer-free current framing also frames a rules-free legacy file
         # (its trailer would read as part of the body), so the current shape is
         # only claimed when the recovered body is the generation's own.
@@ -963,6 +1081,8 @@ class AntigravityAdapter:
             == generation.system_instructions_sha256
         ):
             return content, None
+        if agent_type == "standard":
+            raise ProviderAdapterError("agy_custom_agent_invalid", fatal_generation=True)
         self._require_matching_identity_fields(generation, metadata)
         durable_hash = metadata.get("agent_markdown_sha256")
         if not isinstance(durable_hash, str) or hashlib.sha256(raw).hexdigest() != durable_hash:
@@ -1125,32 +1245,31 @@ class AntigravityAdapter:
         root: Path,
         generation: GenerationRecord,
         metadata: dict[str, object],
-    ) -> str | None:
-        """Prove the rules axis of the identity before any upgrade may write.
+    ) -> tuple[str | None, RuntimeToolPolicy | None]:
+        """Prove the rules and tool_policy identity axes before any write.
 
-        The declared rules presence selects which canonical body, which
-        declaration shapes and which rules-derived identity the rest of the
-        layout is allowed to use, so it is authenticated ahead of the commit
-        phase and not only in the final verification. ``_verify_security_artifacts``
-        repeats these predicates as the last authority; the early copy exists so
-        a fatal can no longer land after a write. Materialized-copy verification
-        stays late by design: those artifacts are healed from the canonical body
-        rather than treated as an authentication input.
+        The declared rules and tool_policy presence select which canonical
+        bodies, which declaration shapes and which derived identity the rest
+        of the layout is allowed to use, so both are authenticated ahead of
+        the commit phase and not only in the final verification.
         """
 
         project_rules = self._canonical_project_rules(root, metadata)
         expected_rules_digest = project_rules_identity_digest(project_rules)
+        tool_policy = self._canonical_tool_policy(root, metadata)
+        expected_policy_digest = tool_policy_identity_digest(tool_policy)
         if (
             generation_identity_parts(
                 runtime_kind=generation.runtime_kind,
                 bootstrap_fingerprint=generation.bootstrap_fingerprint,
                 system_instructions_digest=generation.system_instructions_sha256,
                 project_rules_digest=expected_rules_digest,
+                tool_policy_digest=expected_policy_digest,
             )
             != generation.identity_hash
         ):
-            # A rules-present durable identity can never be reproduced from
-            # metadata that resolves to "no rules" (R1-03 masquerade guard).
+            # A rules- or policy-present durable identity can never be
+            # reproduced from metadata that resolves to absent (masquerade guard).
             raise ProviderAdapterError(
                 "agy_artifact_identity_mismatch", fatal_generation=True
             )
@@ -1163,7 +1282,58 @@ class AntigravityAdapter:
             rules_ok = stored_rules_digest == expected_rules_digest
         if not rules_ok:
             raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
-        return project_rules
+        stored_policy_digest = metadata.get("tool_policy_sha256")
+        if expected_policy_digest is None:
+            policy_ok = stored_policy_digest is None
+        else:
+            policy_ok = stored_policy_digest == expected_policy_digest
+        if not policy_ok:
+            raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
+        return project_rules, tool_policy
+
+    @staticmethod
+    def _parse_canonical_tool_policy(raw: str) -> RuntimeToolPolicy:
+        try:
+            parsed = json.loads(raw)
+            policy = RuntimeToolPolicy.model_validate(parsed)
+        except Exception as exc:
+            raise ProviderAdapterError("agy_tool_policy_invalid", fatal_generation=True) from exc
+        if raw != tool_policy_canonical_json(policy):
+            raise ProviderAdapterError("agy_tool_policy_invalid", fatal_generation=True)
+        return policy
+
+    def _read_canonical_tool_policy_if_present(
+        self,
+        root: Path,
+    ) -> RuntimeToolPolicy | None:
+        raw = CanonicalControlStore(root).read_canonical_if_present(
+            TOOL_POLICY_CANONICAL_NAME
+        )
+        if raw is None:
+            return None
+        return self._parse_canonical_tool_policy(raw)
+
+    def _canonical_tool_policy(
+        self,
+        root: Path,
+        metadata: dict[str, object],
+    ) -> RuntimeToolPolicy | None:
+        present = metadata.get("tool_policy_present")
+        if present is False:
+            stray = CanonicalControlStore(root).read_canonical_if_present(
+                TOOL_POLICY_CANONICAL_NAME
+            )
+            if stray is not None:
+                raise ProviderAdapterError(
+                    "agy_artifact_identity_mismatch", fatal_generation=True
+                )
+            return None
+        if present is not True:
+            raise ProviderAdapterError(
+                "agy_generation_artifact_invalid", fatal_generation=True
+            )
+        raw = CanonicalControlStore(root).read_canonical(TOOL_POLICY_CANONICAL_NAME)
+        return self._parse_canonical_tool_policy(raw)
 
     @staticmethod
     def _has_canonical_project_rules(root: Path) -> bool:
@@ -1260,6 +1430,8 @@ class AntigravityAdapter:
         metadata: dict[str, object],
         agent_markdown: str,
         mcp_manifest: tuple[RuntimeMcpTool, ...] | None,
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
     ) -> None:
         binding_id = str(metadata["binding_id"])
         generation_id = str(metadata["generation_id"])
@@ -1297,7 +1469,9 @@ class AntigravityAdapter:
                 raise ProviderAdapterError("agy_workspace_invalid", fatal_generation=True)
         else:
             workspace.mkdir(parents=True)
-        self._require_profile_only_mcp_control(profile, self._process_work_dir(root))
+        self._require_profile_only_mcp_control(
+            profile, self._process_work_dir(root, tool_policy=tool_policy)
+        )
         CanonicalControlStore(root).prepare()
         mailbox = EphemeralMailbox(
             root / "mailbox",
@@ -1311,7 +1485,7 @@ class AntigravityAdapter:
         )
         self._atomic_write_json(
             profile / ".gemini" / "antigravity-cli" / "settings.json",
-            self._expected_settings(),
+            self._expected_settings(tool_policy=tool_policy),
         )
         mcp_config_path = profile / ".gemini" / "config" / "mcp_config.json"
         # Generation ensure has no per-turn manifest. It must not erase the
@@ -1378,6 +1552,8 @@ class AntigravityAdapter:
         generation: GenerationRecord,
         metadata: dict[str, object],
         mcp_manifest: tuple[RuntimeMcpTool, ...],
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
     ) -> None:
         generation_id = metadata.get("generation_id")
         agent_hash = metadata.get("agent_markdown_sha256")
@@ -1402,17 +1578,22 @@ class AntigravityAdapter:
         agent_name = str(metadata["agent_name"])
         mailbox_root = root / "mailbox"
         project_rules = self._canonical_project_rules(root, metadata)
+        authenticated_policy = self._canonical_tool_policy(root, metadata)
+        if authenticated_policy != tool_policy:
+            raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
+        expected_policy_digest = tool_policy_identity_digest(authenticated_policy)
         if (
             generation_identity_parts(
                 runtime_kind=generation.runtime_kind,
                 bootstrap_fingerprint=generation.bootstrap_fingerprint,
                 system_instructions_digest=generation.system_instructions_sha256,
                 project_rules_digest=project_rules_identity_digest(project_rules),
+                tool_policy_digest=expected_policy_digest,
             )
             != generation.identity_hash
         ):
-            # A rules-present durable identity can never be reproduced from
-            # metadata that resolves to "no rules" (R1-03 masquerade guard).
+            # A rules- or policy-present durable identity can never be
+            # reproduced from metadata that resolves to absent (masquerade guard).
             raise ProviderAdapterError(
                 "agy_artifact_identity_mismatch", fatal_generation=True
             )
@@ -1454,12 +1635,17 @@ class AntigravityAdapter:
         )
         if self._read_json(hooks_path) != self._expected_hooks(mailbox.root):
             raise ProviderAdapterError("agy_hook_policy_invalid", fatal_generation=True)
-        if self._read_json(settings_path) != self._expected_settings():
+        if self._read_json(settings_path) != self._expected_settings(
+            tool_policy=authenticated_policy
+        ):
             raise ProviderAdapterError("agy_deny_policy_invalid", fatal_generation=True)
         if self._read_json(mcp_config_path) != self._expected_mcp_config(
             generation.binding_id, mcp_manifest
         ):
             raise ProviderAdapterError("agy_mcp_config_invalid", fatal_generation=True)
+        agent_type = (
+            authenticated_policy.agent_type if authenticated_policy is not None else None
+        )
         try:
             agent_bytes = agent_path.read_bytes()
             agent_markdown = agent_bytes.decode("utf-8", errors="strict")
@@ -1467,6 +1653,7 @@ class AntigravityAdapter:
                 agent_name,
                 agent_markdown,
                 project_rules=project_rules,
+                agent_type=agent_type,
             )
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise ProviderAdapterError("agy_custom_agent_invalid", fatal_generation=True) from exc
@@ -1485,22 +1672,36 @@ class AntigravityAdapter:
             rules_ok = stored_rules_digest == expected_rules_digest
         if not rules_ok:
             raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
+        stored_policy_digest = metadata.get("tool_policy_sha256")
+        if expected_policy_digest is None:
+            policy_ok = stored_policy_digest is None
+        else:
+            policy_ok = stored_policy_digest == expected_policy_digest
+        if not policy_ok:
+            raise ProviderAdapterError("agy_artifact_identity_mismatch", fatal_generation=True)
         if (
             not layout_workspace.is_dir()
             or self._is_link_or_reparse(layout_workspace)
         ):
             raise ProviderAdapterError("agy_workspace_invalid", fatal_generation=True)
         self._require_profile_only_mcp_control(
-            layout_profile, self._process_work_dir(root)
+            layout_profile, self._process_work_dir(root, tool_policy=authenticated_policy)
         )
         control_store = CanonicalControlStore(root)
         for artifact in self._reserved_artifacts_for(metadata):
             if not control_store.verify(artifact):
                 raise ProviderAdapterError("agy_security_artifact_invalid", fatal_generation=True)
 
-    def _process_work_dir(self, root: Path) -> Path:
-        """AGY process cwd: the configured external directory or the staging workspace."""
+    def _process_work_dir(
+        self,
+        root: Path,
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
+    ) -> Path:
+        """AGY process cwd: standard is always generation-private; g045 may use work_dir."""
 
+        if tool_policy is not None and tool_policy.agent_type == "standard":
+            return root / "workspace"
         return self.work_dir or root / "workspace"
 
     @classmethod
@@ -1551,12 +1752,20 @@ class AntigravityAdapter:
         }
 
     @staticmethod
-    def _expected_settings() -> dict[str, object]:
+    def _expected_settings(
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
+    ) -> dict[str, object]:
+        deny = (
+            STANDARD_AGY_DENY_POLICY
+            if tool_policy is not None and tool_policy.agent_type == "standard"
+            else DENY_POLICY
+        )
         return {
             "modelProvider": "account_default",
             "permissions": {
                 "allow": list(ALLOW_POLICY),
-                "deny": list(DENY_POLICY),
+                "deny": list(deny),
             },
         }
 
@@ -1595,6 +1804,8 @@ class AntigravityAdapter:
         metadata: dict[str, object],
         options: ProcessExecutionOptions,
         mcp_manifest: tuple[RuntimeMcpTool, ...],
+        *,
+        tool_policy: RuntimeToolPolicy | None = None,
     ) -> GenerationLayout:
         required = (
             "binding_id",
@@ -1610,7 +1821,7 @@ class AntigravityAdapter:
             binding_id=str(metadata["binding_id"]),
             root=root,
             profile=root / "profile",
-            work_dir=self._process_work_dir(root),
+            work_dir=self._process_work_dir(root, tool_policy=tool_policy),
             agent_name=str(metadata["agent_name"]),
             provider_session_id=provider_session_id,
             execution_options=options,

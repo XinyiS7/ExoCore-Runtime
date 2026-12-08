@@ -39,6 +39,8 @@ from exocore_runtime.providers.antigravity.process import (
 )
 from exocore_runtime.providers.base import RuntimeProviderAdapter
 from exocore_runtime.providers.fake import DeterministicFakeAdapter
+from exocore_runtime.providers.pi.adapter import PiAdapter
+from exocore_runtime.providers.pi.process import PiProcessConfig, PiProcessSupervisor
 from exocore_runtime.service import RuntimeService
 from exocore_runtime.state_store import RuntimeStateStore
 
@@ -60,6 +62,16 @@ def create_app(
             close_timeout_seconds=config.agy_close_timeout,
             diagnostic_secret_values=(config.token,),
         )
+        pi_process_config = PiProcessConfig.official(
+            config.pi_executable,
+            extra_extensions=config.pi_extra_extensions,
+            init_timeout_seconds=config.pi_init_timeout,
+            idle_timeout_seconds=config.pi_idle_timeout,
+            hard_timeout_seconds=config.pi_hard_timeout,
+            close_timeout_seconds=config.pi_close_timeout,
+            mcp_startup_wait_ms=config.pi_mcp_startup_wait_ms,
+            diagnostic_secret_values=(config.token,),
+        )
         runtime_provider: RuntimeProviderAdapter | Mapping[str, RuntimeProviderAdapter] = {
             "fake": DeterministicFakeAdapter(),
             "antigravity": AntigravityAdapter(
@@ -68,6 +80,13 @@ def create_app(
                 memory_mcp_root=config.effective_memory_mcp_root,
                 mailbox_ttl_seconds=config.agy_mailbox_ttl,
                 work_dir=config.agy_work_dir,
+            ),
+            "pi": PiAdapter(
+                config.effective_provider_data_root,
+                PiProcessSupervisor(pi_process_config),
+                memory_mcp_root=config.effective_memory_mcp_root,
+                mailbox_ttl_seconds=config.pi_mailbox_ttl,
+                work_dir=config.pi_work_dir,
             ),
         }
     else:

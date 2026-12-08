@@ -6,8 +6,18 @@ from collections.abc import Mapping
 import json
 from pathlib import Path
 
-from exocore_runtime.contracts import ContinuityDeltaTurn, TurnRequest
+from exocore_runtime.contracts import TurnRequest
 from exocore_runtime.providers.antigravity.mcp_policy import MCP_SERVER_NAME
+from exocore_runtime.providers.transcript import (
+    _MODEL_ATTACHMENT_PREFIX,
+    _TURN_LABELS,
+    _WIRE_ATTACHMENT_PREFIX,
+    _model_attachment_ref,
+    _raw_section,
+    _render_bootstrap_context,
+    _render_delta_sections,
+    _turn_section,
+)
 
 
 # Native tool exposure for the custom agent: the explicitly declared workload
@@ -30,6 +40,14 @@ AGENT_TOOLS = (
     "search_web",
     "read_url_content",
     "generate_image",
+)
+# Narrowed AGY native tool surface for standard-tier presets (#153 Route A):
+# removes all unbounded host filesystem/shell/image-gen tools. Standard AGY
+# Phase 1 intentionally provides web-readonly native tools plus 3 ExoCore MCP
+# tools and does not claim local file parity with Direct or Pi.
+STANDARD_AGY_AGENT_TOOLS = (
+    "search_web",
+    "read_url_content",
 )
 
 # Declaration history: every tool set this runtime has ever materialized into a
@@ -81,6 +99,22 @@ DENY_POLICY = (
     "execute_url(*)",
     *CHROME_DEVTOOLS_MCP_DENIES,
 )
+# Defense-in-depth Deny > Allow rules for standard-tier AGY presets (#153):
+# blocks native filesystem and shell action namespaces even if invoked directly.
+STANDARD_AGY_DENY_POLICY = (
+    *DENY_POLICY,
+    "read_file(*)",
+    "write_file(*)",
+    "command(*)",
+)
+
+
+def agy_tools_for_agent_type(agent_type: str | None) -> tuple[str, ...]:
+    if agent_type in (None, "g045"):
+        return AGENT_TOOLS
+    if agent_type == "standard":
+        return STANDARD_AGY_AGENT_TOOLS
+    raise ValueError(f"unsupported AGY agent_type: {agent_type!r}")
 
 # Frozen trailer every declaration up to ``agy-tool-perm-v6`` ended with. The
 # current shape carries no trailer: transport vocabulary is never model-visible.
@@ -141,12 +175,15 @@ def render_agent_markdown(
     agent_name: str,
     system_instructions: str,
     project_rules: str | None = None,
+    *,
+    agent_type: str | None = None,
 ) -> str:
+    tools = agy_tools_for_agent_type(agent_type)
     body = system_instructions.strip()
     if project_rules is None:
-        return _agent_markdown_prefix(agent_name, AGENT_TOOLS) + body + "\n"
+        return _agent_markdown_prefix(agent_name, tools) + body + "\n"
     return (
-        _agent_markdown_prefix(agent_name, AGENT_TOOLS)
+        _agent_markdown_prefix(agent_name, tools)
         + body
         + _PROJECT_RULES_BLOCK_PREFIX
         + project_rules
@@ -161,6 +198,7 @@ def extract_rendered_system_instructions(
     project_rules: str | None = None,
     tools: tuple[str, ...] | None | _CurrentTools = _CURRENT_TOOLS,
     transport_trailer: bool = False,
+    agent_type: str | None = None,
 ) -> str:
     """Recover the system instructions body, strictly shaped by the rules value.
 
@@ -170,7 +208,8 @@ def extract_rendered_system_instructions(
     text that the instructions themselves could contain.
 
     ``tools`` selects which declaration shape the framing must match: the
-    default is the live ``AGENT_TOOLS`` policy, ``None`` is the pre-CP2 shape
+    default is the live tier policy (``AGENT_TOOLS`` for g045 / legacy,
+    ``STANDARD_AGY_AGENT_TOOLS`` for standard), ``None`` is the pre-CP2 shape
     without a ``tools:`` key, and an explicit tuple is one historical shape.
     Legacy recognition relies on this; the default path is byte-identical to
     the pre-upgrade behavior. ``transport_trailer`` selects the pre-v7 framing
@@ -181,9 +220,12 @@ def extract_rendered_system_instructions(
     middle as-is (no marker scanning, see R1-02).
     """
 
+    resolved_tools = (
+        agy_tools_for_agent_type(agent_type) if tools is _CURRENT_TOOLS else tools
+    )
     prefix = _agent_markdown_prefix(
         agent_name,
-        AGENT_TOOLS if tools is _CURRENT_TOOLS else tools,
+        resolved_tools,
     )
     suffix = (
         "\n\n" + _LEGACY_TRANSPORT_INSTRUCTIONS + "\n" if transport_trailer else "\n"
@@ -229,112 +271,6 @@ def _agent_markdown_prefix(agent_name: str, tools: tuple[str, ...] | None) -> st
         f"{tools_block}"
         "---\n"
     )
-
-
-def _raw_section(label: str, content: str) -> str:
-    return f"--- {label} ---\n{content}\n--- end {label} ---"
-
-
-_TURN_LABELS = {"user": "User", "assistant": "Assistant"}
-
-
-def _turn_section(role: str, content: str, timestamp: str | None = None) -> str:
-    """Render one transcript turn; only the role and a user turn's time show."""
-
-    label = _TURN_LABELS[role]
-    header = f"{label} · {timestamp}" if timestamp else label
-    return f"--- {header} ---\n{content}\n--- end {label} ---"
-
-
-def _render_bootstrap_context(bootstrap_context: dict) -> list[str]:
-    """Render canonical continuity as a plain alternating User/Assistant transcript.
-
-    Internal structure names never reach the model: the fake pair opens the
-    transcript and, as on ExoCore's native cold path, the buffer joins the fake
-    assistant turn. String bodies are never JSON-serialized here: real line
-    breaks therefore stay real line breaks, while an intentional literal ``\\n``
-    stays literal. Unknown bootstrap fields retain a deterministic JSON
-    fallback so the Runtime's generic dict contract remains usable outside
-    ExoCore's canonical bootstrap shape.
-    """
-
-    sections: list[str] = []
-    consumed = {"synthetic_fake_pair", "buffer_turns", "historical_flow"}
-
-    fake_pair = bootstrap_context.get("synthetic_fake_pair")
-    if not isinstance(fake_pair, dict):
-        fake_pair = {}
-    fake_user = fake_pair.get("user")
-    if isinstance(fake_user, str):
-        sections.append(_turn_section("user", fake_user))
-    assistant_parts = [
-        part
-        for part in (fake_pair.get("assistant"), bootstrap_context.get("buffer_turns"))
-        if isinstance(part, str) and part
-    ]
-    if assistant_parts:
-        sections.append(_turn_section("assistant", "\n\n".join(assistant_parts)))
-
-    historical_flow = bootstrap_context.get("historical_flow")
-    if isinstance(historical_flow, list):
-        for item in historical_flow:
-            if (
-                not isinstance(item, dict)
-                or item.get("role") not in _TURN_LABELS
-                or not isinstance(item.get("content"), str)
-            ):
-                continue
-            sections.append(
-                _turn_section(item["role"], item["content"], item.get("timestamp"))
-            )
-
-    extras = {
-        key: value
-        for key, value in bootstrap_context.items()
-        if key not in consumed
-    }
-    if extras:
-        sections.append(
-            _raw_section(
-                "AdditionalBootstrapData JSON",
-                json.dumps(
-                    extras,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            )
-        )
-
-    return sections
-
-
-def _render_delta_sections(
-    delta: tuple[ContinuityDeltaTurn, ...],
-) -> list[str]:
-    """Render canonical prior-continuity delta turns as transcript sections.
-
-    Ordering follows the frozen array order and the sections use the same
-    User/Assistant convention as the bootstrap transcript, so later-turn
-    catch-up reads as ordinary conversation. String bodies are never
-    JSON-serialized: real line breaks stay real line breaks and an intentional
-    literal ``\\n`` stays literal.
-    """
-
-    return [_turn_section(turn.role, turn.content, turn.timestamp) for turn in delta]
-
-
-_WIRE_ATTACHMENT_PREFIX = "att-"
-_MODEL_ATTACHMENT_PREFIX = "att:"
-
-
-def _model_attachment_ref(artifact_id: str) -> str:
-    """Project the validated wire id ``att-<id>`` to the model-visible ``att:<id>``.
-
-    Presentation only (ExoCore #89): ExoCore's ``add_to_collection`` resolves and
-    authorizes the ref; Runtime never derives it from paths or filenames.
-    """
-    return _MODEL_ATTACHMENT_PREFIX + artifact_id.removeprefix(_WIRE_ATTACHMENT_PREFIX)
 
 
 def _current_user_content(
