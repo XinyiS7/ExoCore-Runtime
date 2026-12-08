@@ -439,6 +439,9 @@ class PiProcessSupervisor:
                             updated = await self._refresh_session_file(session)
                             if updated is not None and on_session_file is not None:
                                 on_session_file(updated)
+                        async with lock:
+                            if session.active_request_id == request_id:
+                                session.active_request_id = None
                     yield event
 
             if not prompt_ack:

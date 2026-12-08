@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from exocore_runtime.contracts import (
@@ -213,19 +214,20 @@ class PiAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for line in self.record_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        self.assertEqual(len(records), 2)
+        spawn_records = [r for r in records if "argv" in r]
+        self.assertEqual(len(spawn_records), 2)
         gen_root = self._gen_root(b_std)
-        self.assertEqual(Path(records[0]["cwd"]).resolve(), (gen_root / "workspace").resolve())
-        self.assertNotEqual(Path(records[0]["cwd"]).resolve(), self.external_work_dir.resolve())
-        tools_idx = records[0]["argv"].index("--tools")
-        std_tools = records[0]["argv"][tools_idx + 1].split(",")
+        self.assertEqual(Path(spawn_records[0]["cwd"]).resolve(), (gen_root / "workspace").resolve())
+        self.assertNotEqual(Path(spawn_records[0]["cwd"]).resolve(), self.external_work_dir.resolve())
+        tools_idx = spawn_records[0]["argv"].index("--tools")
+        std_tools = spawn_records[0]["argv"][tools_idx + 1].split(",")
         self.assertNotIn("bash", std_tools)
         self.assertNotIn("edit", std_tools)
         self.assertIn("append", std_tools)
         self.assertIn("mcp__exocore_memory__*", std_tools)
-        self.assertIn("--session-dir", records[0]["argv"])
-        self.assertIn("--session", records[1]["argv"])
-        self.assertNotIn("--session-dir", records[1]["argv"])
+        self.assertIn("--session-dir", spawn_records[0]["argv"])
+        self.assertIn("--session", spawn_records[1]["argv"])
+        self.assertNotIn("--session-dir", spawn_records[1]["argv"])
 
         # 2. g045 Pi: keeps external pi_work_dir and full tools including bash & edit.
         b_g045 = uuid4()
@@ -237,7 +239,7 @@ class PiAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for line in self.record_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        g_rec = records[-1]
+        g_rec = [r for r in records if "argv" in r][-1]
         self.assertEqual(Path(g_rec["cwd"]).resolve(), self.external_work_dir.resolve())
         g_tools = g_rec["argv"][g_rec["argv"].index("--tools") + 1].split(",")
         self.assertIn("bash", g_tools)
@@ -406,6 +408,179 @@ class PiAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
         events = await task
         self.assertEqual(cancel_res.status, "cancelled")
         self.assertEqual(events[-1].terminal_status, "cancelled")
+
+    async def test_f01_certified_done_and_error_survive_mailbox_cleanup_oserror_and_recover(self) -> None:
+        """Stage 2 R1 F-01: post-certification cleanup OSError must never rewrite terminal truth."""
+        service, adapter = self.build_service()
+        binding_id = uuid4()
+        await service.ensure_generation(binding_id, self._pi_spec(self._standard_policy()))
+
+        # 1. Valid consumed receipt + provider done + forced cleanup OSError -> done/completed preserved!
+        real_cleanup = EphemeralMailbox.cleanup_request
+        cleanup_calls = 0
+
+        def _failing_cleanup(mb_self):
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+            raise OSError("simulated windows lock on mailbox")
+
+        with patch.object(EphemeralMailbox, "cleanup_request", _failing_cleanup):
+            events_done = await self._run_turn(service, binding_id, first=True)
+
+        self.assertEqual(events_done[-1].event_type, "done")
+        self.assertEqual(events_done[-1].payload, {"finish_reason": "stop"})
+        self.assertEqual(events_done[-1].terminal_status, "completed")
+        self.assertGreaterEqual(cleanup_calls, 1)
+        self.assertIn(str(binding_id), adapter._mailbox_cleanup_residue)
+
+        # Simulate leftover pending.json residue from the failed cleanup, then verify next turn
+        # retries cleanup cleanly and is NOT permanently blocked by ephemeral_pending_conflict.
+        mailbox_root = self._gen_root(binding_id) / "mailbox"
+        (mailbox_root / "pending.json").write_text('{"stale":true}', encoding="utf-8")
+        events_next = await self._run_turn(service, binding_id, first=False)
+        self.assertEqual(events_next[-1].event_type, "done")
+        self.assertNotIn(str(binding_id), adapter._mailbox_cleanup_residue)
+        self.assertFalse((mailbox_root / "pending.json").exists())
+
+        # 2. Valid consumed receipt + provider error (stopReason=error) + cleanup OSError -> preserves pi_result_error!
+        await service.shutdown()
+        service_err, _ = self.build_service(extra_env={"FAKE_PI_STOP_REASON": "error"})
+        b_err = uuid4()
+        await service_err.ensure_generation(b_err, self._pi_spec(self._standard_policy()))
+        with patch.object(EphemeralMailbox, "cleanup_request", _failing_cleanup):
+            events_err = await self._run_turn(service_err, b_err, first=True)
+        self.assertEqual(events_err[-1].event_type, "error")
+        self.assertEqual(events_err[-1].payload["code"], "pi_result_error")
+        self.assertEqual(events_err[-1].terminal_status, "failed")
+        await service_err.shutdown()
+
+        # 3. Missing/invalid receipt STILL fails closed (ephemeral_receipt_missing, indeterminate).
+        service_bad, _ = self.build_service(extra_env={"FAKE_PI_SKIP_MAILBOX": "1"})
+        b_bad = uuid4()
+        await service_bad.ensure_generation(b_bad, self._pi_spec(self._standard_policy()))
+        events_bad = await self._run_turn(service_bad, b_bad, first=True)
+        self.assertEqual(events_bad[-1].event_type, "error")
+        self.assertEqual(events_bad[-1].payload["code"], "ephemeral_receipt_missing")
+        self.assertEqual(events_bad[-1].terminal_status, "indeterminate")
+        # Ensure real_cleanup reference stays unused-warning free.
+        self.assertTrue(callable(real_cleanup))
+
+    async def test_f02_active_turn_ro_roots_never_leaks_prior_inspection_across_turns_or_restart(self) -> None:
+        """Stage 2 R1 F-02: prepare_turn replaces roots from empty base; startup clears stale roots."""
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node executable required for F-02 gate verification")
+
+        service1, adapter1 = self.build_service()
+        binding_id = uuid4()
+        await service1.ensure_generation(binding_id, self._pi_spec(self._standard_policy()))
+        gen_root = self._gen_root(binding_id)
+
+        # Turn A: complete turn 1, then simulate a prior turn's staged inspection still present on disk
+        # (including stale active_turn_ro_roots.json as if unlink had failed on Windows).
+        req_a = uuid4()
+        self.assertEqual((await self._run_turn(service1, binding_id, first=True, request_id=req_a))[-1].event_type, "done")
+        staged_insp = await adapter1.stage_inspection(
+            str(binding_id),
+            str(req_a),
+            "item-1",
+            "image/png",
+            VALID_PNG,
+            guard=lambda: None,
+        )
+        self.assertTrue(staged_insp.is_file())
+        pre_turn_b_roots = json.loads((gen_root / "active_turn_ro_roots.json").read_text(encoding="utf-8"))
+        self.assertEqual(pre_turn_b_roots.get("turn_inspections"), str(staged_insp.parent))
+
+        # Turn B: attachment ONLY (no inspection). Must replace snapshot from empty base!
+        req_b = uuid4()
+        txt_bytes = b"turn-b-note"
+        await service1.stage_attachment(binding_id, req_b, "att-2", txt_bytes)
+        att_manifest = AttachmentManifest(
+            artifact_id="att-2",
+            display_name="b.txt",
+            mime_type="text/plain",
+            size=len(txt_bytes),
+            sha256=hashlib.sha256(txt_bytes).hexdigest(),
+        )
+        ev_b = await self._run_turn(
+            service1,
+            binding_id,
+            first=False,
+            attachments=(att_manifest,),
+            request_id=req_b,
+        )
+        self.assertEqual(ev_b[-1].event_type, "done")
+
+        # Inspect the exact active_turn_ro_roots.json captured DURING turn B execution.
+        turn_snapshots = [
+            json.loads(line)["turn_active_roots"]
+            for line in self.record_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and "turn_active_roots" in json.loads(line)
+        ]
+        turn_b_roots = turn_snapshots[-1]
+        self.assertIsNotNone(turn_b_roots)
+        self.assertEqual(turn_b_roots.get("request_id"), str(req_b))
+        self.assertIn("turn_attachments", turn_b_roots)
+        self.assertNotIn("turn_inspections", turn_b_roots)
+
+        # Verify production Node gate blocks reading turn A's inspection under turn B's snapshot
+        # AND omits unconfigured turn_inspections/ from the allowed aliases hint!
+        gate_ts = EXOCORE_PI_EXTENSION_PATH.with_name("exocore_policy_gate.ts")
+        probe_script = self.root / "f02_gate_check.mjs"
+        probe_script.write_text(
+            f"""
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+const mod = await import(pathToFileURL({json.dumps(str(gate_ts))}).href);
+const policy = {json.dumps(self._standard_policy().model_dump(mode="json"))};
+const turnBRoots = {json.dumps(turn_b_roots)};
+const resOld = mod.evaluateStandardToolCall("read", {{ path: "turn_inspections/item-1.png" }}, policy, turnBRoots);
+assert.equal(resOld.block, true, "Stale turn A inspection must be blocked in turn B");
+const allowedPart = resOld.reason.split("Allowed aliases:")[1] || "";
+assert.ok(allowedPart.includes("turn_attachments/"), `Expected active turn_attachments/ in allowed list: ${{resOld.reason}}`);
+assert.ok(!allowedPart.includes("turn_inspections/"), `Unconfigured turn_inspections/ should not be listed as allowed: ${{resOld.reason}}`);
+const resAtt = mod.evaluateStandardToolCall("read", {{ path: "turn_attachments/att-2.txt" }}, policy, turnBRoots);
+assert.equal(resAtt.block, false, "Current turn B attachment must be readable");
+console.log("F02_GATE_OK");
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [node_bin, str(probe_script)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("F02_GATE_OK", proc.stdout)
+
+        # Same-turn stage_inspection AFTER prepare preserves same-request turn_attachments and adds turn_inspections!
+        req_c = uuid4()
+        adapter1._replace_active_turn_ro_roots(
+            gen_root,
+            request_id=str(req_c),
+            turn_attachments=str((gen_root / "workspace" / str(req_b) / "attachments").resolve()),
+        )
+        staged_c = await adapter1.stage_inspection(
+            str(binding_id),
+            str(req_c),
+            "item-7",
+            "image/png",
+            VALID_PNG,
+            guard=lambda: None,
+        )
+        same_turn_roots = json.loads((gen_root / "active_turn_ro_roots.json").read_text(encoding="utf-8"))
+        self.assertEqual(same_turn_roots["request_id"], str(req_c))
+        self.assertIn("turn_attachments", same_turn_roots)
+        self.assertEqual(same_turn_roots["turn_inspections"], str(staged_c.parent))
+
+        # Crash/restart recovery: stale active_turn_ro_roots.json on disk is cleared at startup!
+        await service1.shutdown()
+        self.assertTrue((gen_root / "active_turn_ro_roots.json").is_file())
+        _service2, _adapter2 = self.build_service()
+        self.assertFalse((gen_root / "active_turn_ro_roots.json").exists())
 
 
 class PiExtensionPolicyGateNodeTests(unittest.TestCase):

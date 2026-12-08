@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -204,10 +205,11 @@ class PiAdapter:
         self.memory_mcp_python = str(Path(sys.executable).resolve())
         self.mailbox_ttl_seconds = mailbox_ttl_seconds
         self._requests: dict[tuple[str, str], _PiRequestState] = {}
+        self._mailbox_cleanup_residue: set[str] = set()
         self._artifact_locks: dict[str, asyncio.Lock] = {}
         self._artifact_locks_guard = asyncio.Lock()
         self._shutting_down = False
-        self._cleanup_stale_mailboxes()
+        self._cleanup_stale_turn_state()
 
     def resolve_execution(
         self,
@@ -280,7 +282,11 @@ class PiAdapter:
                 mime_type,
                 data,
             )
-            self._update_active_turn_ro_roots(root, turn_inspections=str(staged.parent))
+            self._attach_turn_inspection_root(
+                root,
+                request_id=request_id,
+                turn_inspections=str(staged.parent),
+            )
             return staged
 
     async def discard_inspections(self, binding_id: str, request_id: str) -> None:
@@ -332,11 +338,19 @@ class PiAdapter:
                 )
                 images: list[dict[str, str]] = []
                 display_paths: dict[str, str] = {}
-                if materialized:
-                    attachment_dir = str((root / "workspace" / request_id / "attachments").resolve())
-                    self._update_active_turn_ro_roots(root, turn_attachments=attachment_dir)
-                else:
-                    self._clear_active_turn_ro_roots(root)
+                attachment_dir = (
+                    str((root / "workspace" / request_id / "attachments").resolve())
+                    if materialized
+                    else None
+                )
+                # Always replace the per-turn roots snapshot from an empty base so
+                # stale aliases (e.g. a previous turn's turn_inspections) can never
+                # leak across turns even if a prior unlink failed.
+                self._replace_active_turn_ro_roots(
+                    root,
+                    request_id=request_id,
+                    turn_attachments=attachment_dir,
+                )
 
                 for att in request.attachments:
                     abs_path = materialized[att.artifact_id]
@@ -363,6 +377,11 @@ class PiAdapter:
                     session_file=session_file,
                 )
                 mailbox = self._mailbox(binding_id)
+                if binding_id in self._mailbox_cleanup_residue:
+                    # Retry clearing post-terminal mailbox residue from an earlier
+                    # turn so transient cleanup errors never permanently block new turns.
+                    mailbox.cleanup_request()
+                    self._mailbox_cleanup_residue.discard(binding_id)
                 payload_hash = mailbox.prepare(request_id, request.ephemeral_current)
                 prompt_message = _render_pi_user_prompt(
                     request,
@@ -449,23 +468,26 @@ class PiAdapter:
                 _LOGGER.warning("Failed to persist Pi session_file for binding=%s", binding_id)
 
         try:
-            async for event in self.supervisor.stream_turn(
-                binding_id,
-                request_id,
-                prompt_message=state.prompt_message,
-                images=state.images,
-                on_session_file=_record_session_file,
-            ):
-                if event.event_type == "usage":
-                    deferred_usage.append(event)
-                    continue
-                if event.event_type in {"done", "error"}:
-                    certified = await self._certify_request(binding_id, request_id, event)
-                    for usage in deferred_usage:
-                        yield usage
-                    yield certified
-                    return
-                yield event
+            async with aclosing(
+                self.supervisor.stream_turn(
+                    binding_id,
+                    request_id,
+                    prompt_message=state.prompt_message,
+                    images=state.images,
+                    on_session_file=_record_session_file,
+                )
+            ) as provider_stream:
+                async for event in provider_stream:
+                    if event.event_type == "usage":
+                        deferred_usage.append(event)
+                        continue
+                    if event.event_type in {"done", "error"}:
+                        certified = await self._certify_request(binding_id, request_id, event)
+                        for usage in deferred_usage:
+                            yield usage
+                        yield certified
+                        return
+                    yield event
         except asyncio.CancelledError as exc:
             original_failure = exc
             raise
@@ -613,15 +635,35 @@ class PiAdapter:
                         terminal_status="indeterminate",
                     )
                 certified = candidate
-            try:
-                state.mailbox.cleanup_request()
-                state.mailbox_cleaned = True
-            except OSError as cleanup_error:
-                if failure is None:
-                    raise ProviderAdapterError("ephemeral_cleanup_failed") from cleanup_error
-                failure.add_note("ephemeral mailbox cleanup also failed")
+            # Commit certified provider terminal BEFORE auxiliary mailbox cleanup:
+            # a post-certification cleanup OSError must never rewrite or discard
+            # already-certified provider terminal truth (F-01).
             state.certified_terminal = certified
+            self._best_effort_post_terminal_mailbox_cleanup(
+                binding_id, request_id, state
+            )
             return certified
+
+    def _best_effort_post_terminal_mailbox_cleanup(
+        self,
+        binding_id: str,
+        request_id: str,
+        state: _PiRequestState,
+    ) -> None:
+        if state.mailbox_cleaned:
+            return
+        try:
+            state.mailbox.cleanup_request()
+            state.mailbox_cleaned = True
+            self._mailbox_cleanup_residue.discard(binding_id)
+        except OSError as cleanup_error:
+            self._mailbox_cleanup_residue.add(binding_id)
+            _LOGGER.warning(
+                "Pi post-certification mailbox cleanup deferred: binding=%s request=%s error=%s",
+                binding_id,
+                request_id,
+                type(cleanup_error).__name__,
+            )
 
     def _finalize_request_stream(
         self,
@@ -635,10 +677,19 @@ class PiAdapter:
         self._clear_active_turn_ro_roots(state.active_turn_roots_path.parent)
         if state.mailbox_cleaned:
             return
+        if state.certified_terminal is not None:
+            # Terminal truth is already certified and published; retry cleanup
+            # best-effort without turning a completed turn into a failure.
+            self._best_effort_post_terminal_mailbox_cleanup(
+                binding_id, request_id, state
+            )
+            return
         try:
             state.mailbox.cleanup_request()
             state.mailbox_cleaned = True
+            self._mailbox_cleanup_residue.discard(binding_id)
         except OSError as cleanup_error:
+            self._mailbox_cleanup_residue.add(binding_id)
             if original_failure is None:
                 raise ProviderAdapterError("ephemeral_cleanup_failed") from cleanup_error
             original_failure.add_note("ephemeral mailbox cleanup also failed")
@@ -1142,42 +1193,67 @@ class PiAdapter:
             directory.mkdir(parents=True, exist_ok=True)
         CanonicalControlStore(root).prepare()
 
-    def _update_active_turn_ro_roots(
+    def _replace_active_turn_ro_roots(
         self,
         root: Path,
         *,
+        request_id: str,
         turn_attachments: str | None = None,
-        turn_inspections: str | None = None,
     ) -> None:
+        """Atomically write a fresh request-scoped roots snapshot from an empty base."""
+
         path = root / "active_turn_ro_roots.json"
-        current: dict[str, str] = {}
+        payload: dict[str, str] = {"request_id": request_id}
+        if turn_attachments is not None:
+            payload["turn_attachments"] = turn_attachments
+        self._atomic_write_json(path, payload)
+
+    def _attach_turn_inspection_root(
+        self,
+        root: Path,
+        *,
+        request_id: str,
+        turn_inspections: str,
+    ) -> None:
+        """Add ``turn_inspections`` strictly onto the same active request's snapshot."""
+
+        path = root / "active_turn_ro_roots.json"
+        payload: dict[str, str] = {"request_id": request_id}
         if path.is_file() and not self._is_link_or_reparse(path):
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    current = {
-                        k: v
-                        for k, v in loaded.items()
-                        if k in {"turn_attachments", "turn_inspections"}
-                        and isinstance(v, str)
-                    }
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("request_id") == request_id
+                    and isinstance(loaded.get("turn_attachments"), str)
+                    and loaded["turn_attachments"]
+                ):
+                    payload["turn_attachments"] = loaded["turn_attachments"]
             except Exception:
-                current = {}
-        if turn_attachments is not None:
-            current["turn_attachments"] = turn_attachments
-        if turn_inspections is not None:
-            current["turn_inspections"] = turn_inspections
-        self._atomic_write_json(path, current)
+                pass
+        payload["turn_inspections"] = turn_inspections
+        self._atomic_write_json(path, payload)
 
-    @staticmethod
-    def _clear_active_turn_ro_roots(root: Path) -> None:
+    def _clear_active_turn_ro_roots(self, root: Path) -> None:
+        """Remove or immediately invalidate ``active_turn_ro_roots.json``."""
+
         path = root / "active_turn_ro_roots.json"
         try:
             path.unlink()
         except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+            return
+        except OSError as exc:
+            _LOGGER.warning(
+                "Pi active_turn_ro_roots unlink failed (%s); overwriting empty snapshot",
+                type(exc).__name__,
+            )
+            try:
+                self._atomic_write_json(path, {})
+            except OSError as overwrite_exc:
+                _LOGGER.warning(
+                    "Pi active_turn_ro_roots invalidation write also failed (%s)",
+                    type(overwrite_exc).__name__,
+                )
 
     def _update_provider_session(
         self,
@@ -1219,8 +1295,13 @@ class PiAdapter:
             ttl_seconds=self.mailbox_ttl_seconds,
         )
 
-    def _cleanup_stale_mailboxes(self) -> None:
+    def _cleanup_stale_turn_state(self) -> None:
+        # Clear any stale active_turn_ro_roots snapshots from prior runs/crashes
+        # before any generation can serve a new turn (F-02).
+        for stale_roots in self.data_root.glob("*/active_turn_ro_roots.json"):
+            self._clear_active_turn_ro_roots(stale_roots.parent)
         for metadata_path in self.data_root.glob("*/generation.json"):
+            self._clear_active_turn_ro_roots(metadata_path.parent)
             metadata = self._read_json(metadata_path)
             binding_id = metadata.get("binding_id")
             generation_id = metadata.get("generation_id")

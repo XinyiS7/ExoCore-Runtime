@@ -126,11 +126,20 @@ export function loadActiveTurnReadRoots(filePath: string | undefined): ActiveTur
   }
 }
 
-function formatAllowedAliases(policy: RuntimeToolPolicyJson, mode: "read" | "write"): string {
+function formatAllowedAliases(
+  policy: RuntimeToolPolicyJson,
+  mode: "read" | "write",
+  activeTurnRoots: ActiveTurnReadRoots = {},
+): string {
   const entries = mode === "write" ? policy.write_roots : policy.read_roots;
   const aliases = entries.map((entry) => `${entry.alias}/`);
   if (mode === "read") {
-    aliases.push("turn_attachments/", "turn_inspections/");
+    if (activeTurnRoots.turn_attachments) {
+      aliases.push("turn_attachments/");
+    }
+    if (activeTurnRoots.turn_inspections) {
+      aliases.push("turn_inspections/");
+    }
   }
   return aliases.length > 0 ? aliases.join(", ") : "(none)";
 }
@@ -142,7 +151,7 @@ export function resolveStandardPath(
   activeTurnRoots: ActiveTurnReadRoots = {},
 ): PathGateDecision {
   const mode: "read" | "write" = WRITE_TOOLS.has(toolName) ? "write" : "read";
-  const allowedList = formatAllowedAliases(policy, mode);
+  const allowedList = formatAllowedAliases(policy, mode, activeTurnRoots);
 
   if (typeof rawInputPath !== "string" || rawInputPath.trim().length === 0) {
     return {

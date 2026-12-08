@@ -169,6 +169,18 @@ def main() -> None:
                 if aborted:
                     continue
 
+            roots_path = os.environ.get("EXOCORE_PI_ACTIVE_TURN_ROOTS_PATH")
+            if record_path and roots_path:
+                snapshot = None
+                rp = Path(roots_path)
+                if rp.is_file():
+                    snapshot = json.loads(rp.read_text(encoding="utf-8"))
+                with Path(record_path).open("a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps({"turn_active_roots": snapshot}, ensure_ascii=False)
+                        + "\n"
+                    )
+
             images = cmd.get("images") or []
             _emit(
                 {
@@ -206,12 +218,13 @@ def main() -> None:
                     },
                 }
             )
+            stop_reason = os.environ.get("FAKE_PI_STOP_REASON", "stop")
             _emit(
                 {
                     "type": "message_end",
                     "message": {
                         "role": "assistant",
-                        "stopReason": "stop",
+                        "stopReason": stop_reason,
                         "usage": {
                             "input": 100,
                             "output": 40,
