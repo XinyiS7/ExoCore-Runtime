@@ -263,8 +263,8 @@ class AttachmentContractTests(unittest.TestCase):
                 "chronicle",
                 "memory_search",
                 "private_log",
-                "wakeup",
-                "rhythm_policy",
+                "wakeup_alarm",
+                "wakeup_rhythm",
                 "use_skill",
                 "trace_self",
                 "wezterm_bridge",
@@ -325,7 +325,7 @@ class AttachmentContractTests(unittest.TestCase):
         )
         self.assertEqual(
             runtime_mcp_manifest_sha256(manifest),
-            "85d5be6039b41c95420a5096cd9e649ea39df5a89a6c186a5d962c38114fc6b4",
+            "07327306da5cf92b7c7e7fbaf302d14a13e26515b8193c85c98134f264723b22",
         )
 
     def test_manifest_is_identity_metadata_only(self):
