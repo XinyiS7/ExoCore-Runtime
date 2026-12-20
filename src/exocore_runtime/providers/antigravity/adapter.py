@@ -95,6 +95,12 @@ from exocore_runtime.state_store import GenerationRecord
 _LOGGER = logging.getLogger(__name__)
 
 _EXTENDED_PATH_PREFIX = "\\\\?\\"
+# AGY 1.6.x decides it is signed in from this empty marker under
+# USERPROFILE; the OAuth credential itself stays in the user's OS
+# credential store. The Runtime creates its own empty marker in each
+# generation profile and never copies anything from the real home
+# (XinyiS7/ExoCore#178).
+_SIGNIN_MARKER = (".gemini", "antigravity-unified-session")
 
 
 def _extended_delete_path(root: Path) -> str:
@@ -1500,6 +1506,14 @@ class AntigravityAdapter:
             profile / ".gemini" / "config" / "agents" / agent_name / "agent.md",
             agent_markdown,
         )
+        try:
+            # Rewritten on every prepare like hooks.json: a missing, non-empty
+            # or symlinked marker is replaced by an ordinary empty file.
+            self._atomic_write_bytes(profile.joinpath(*_SIGNIN_MARKER), b"")
+        except OSError as exc:
+            raise ProviderAdapterError(
+                "agy_security_artifact_invalid", fatal_generation=True
+            ) from exc
 
     def _restore_reserved_control_artifacts(
         self,
@@ -1603,6 +1617,7 @@ class AntigravityAdapter:
         agent_path = (
             layout_profile / ".gemini" / "config" / "agents" / agent_name / "agent.md"
         )
+        signin_marker = layout_profile.joinpath(*_SIGNIN_MARKER)
         controlled_paths = (
             layout_profile,
             layout_profile / ".gemini",
@@ -1623,9 +1638,12 @@ class AntigravityAdapter:
             mcp_config_path,
             settings_path,
             agent_path,
+            signin_marker,
             layout_workspace,
         )
         if any(self._is_link_or_reparse(path) for path in controlled_paths):
+            raise ProviderAdapterError("agy_security_artifact_invalid", fatal_generation=True)
+        if not signin_marker.is_file() or signin_marker.stat().st_size != 0:
             raise ProviderAdapterError("agy_security_artifact_invalid", fatal_generation=True)
         mailbox = EphemeralMailbox(
             mailbox_root,

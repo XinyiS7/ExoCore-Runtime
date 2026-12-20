@@ -1,4 +1,4 @@
-"""Strict official AGY >=1.5.13,<1.6 NDJSON parsing and normalized rendering."""
+"""Strict official AGY >=1.5.13,<1.7 NDJSON parsing and normalized rendering."""
 
 from __future__ import annotations
 
