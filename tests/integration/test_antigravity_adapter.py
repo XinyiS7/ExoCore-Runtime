@@ -1312,15 +1312,118 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events[-1].payload, {"code": "agy_version_unsupported"})
                 self.assertFalse(any(item["kind"] == "turn" for item in self.evidence()))
 
-    async def test_1_5_13_and_production_1_5_19_are_accepted(self) -> None:
-        # 1.5.13 is the fixture default ("normal").
-        for scenario in ("normal", "version_1_5_19"):
+    async def test_1_5_13_1_5_19_and_production_1_6_1_are_accepted(self) -> None:
+        # 1.5.13 is the fixture default ("normal"). The 1.6.1 fake reports
+        # signed out without the sign-in marker, so its pass also proves that
+        # prepare wrote the marker into the isolated generation profile.
+        for scenario in ("normal", "version_1_5_19", "version_1_6_1"):
             with self.subTest(scenario=scenario):
                 events = await self.first_turn_in_own_root(scenario)
                 self.assertEqual(events[-1].event_type, "done")
                 self.assertEqual(
                     len([item for item in self.evidence() if item["kind"] == "turn"]), 1
                 )
+                profile = next(self.data_root.iterdir()) / "profile"
+                marker = profile / ".gemini" / "antigravity-unified-session"
+                self.assertTrue(marker.is_file())
+                self.assertFalse(marker.is_symlink())
+                self.assertEqual(marker.stat().st_size, 0)
+                spawns = [item for item in self.evidence() if item["kind"] == "spawn"]
+                self.assertEqual(Path(spawns[-1]["userprofile"]), profile)
+                self.assertEqual(Path(spawns[-1]["home"]), profile)
+                self.assertNotEqual(
+                    Path(spawns[-1]["userprofile"]), Path.home()
+                )
+
+    def test_fake_agy_1_6_1_is_signed_in_only_with_empty_profile_marker(self) -> None:
+        """XinyiS7/ExoCore#178 Gate 0: AGY 1.6.x login discovery is this marker."""
+
+        fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fake_agy.py"
+        profile = self.root / "fake-1-6-profile"
+        profile.mkdir()
+        environment = {
+            **os.environ,
+            "FAKE_AGY_SCENARIO": "version_1_6_1",
+            "FAKE_AGY_EVIDENCE": str(self.evidence_path),
+            "USERPROFILE": str(profile),
+            "HOME": str(profile),
+        }
+
+        def run(*arguments):
+            return subprocess.run(
+                [sys.executable, str(fixture), *arguments],
+                env=environment,
+                capture_output=True,
+                timeout=30,
+                creationflags=NO_WINDOW,
+                check=False,
+            )
+
+        models = run("models")
+        quota = run("-p", "/quota", "--output-format", "json")
+        self.assertEqual(models.returncode, 1)
+        self.assertIn(b"sign in", models.stderr)
+        self.assertEqual(quota.returncode, 1)
+
+        marker = profile / ".gemini" / "antigravity-unified-session"
+        marker.parent.mkdir()
+        marker.write_bytes(b"")
+        models = run("models")
+        quota = run("-p", "/quota", "--output-format", "json")
+        self.assertEqual(models.returncode, 0)
+        self.assertTrue(AgyProcessSupervisor._parse_models(models.stdout))
+        self.assertEqual(quota.returncode, 0)
+        AgyProcessSupervisor._parse_quota(quota.stdout)
+
+    async def signin_marker_layout(self):
+        service, _ = self.build_service()
+        await service.ensure_generation(self.binding_id, self.spec)
+        await collect(service, self.binding_id, self.turn(bootstrap={"history": []}))
+        await service.shutdown()
+        self.services.remove(service)
+        marker = (
+            next(self.data_root.iterdir())
+            / "profile"
+            / ".gemini"
+            / "antigravity-unified-session"
+        )
+        restarted, adapter = self.build_service()
+        durable_generation = restarted.store.get_generation(str(self.binding_id))
+        options = adapter.resolve_execution(
+            "gemini-3.1-pro-preview",
+            "auto",
+        ).process_options.model_copy(
+            update={
+                "mcp_manifest_sha256": runtime_mcp_manifest_sha256(self.manifest())
+            }
+        )
+
+        def load():
+            adapter._load_layout(durable_generation, options, self.manifest())
+
+        return marker, load
+
+    async def test_prepare_heals_missing_or_non_empty_signin_marker(self) -> None:
+        marker, load = await self.signin_marker_layout()
+        self.assertEqual(marker.stat().st_size, 0)
+
+        marker.unlink()
+        load()
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.stat().st_size, 0)
+
+        marker.write_bytes(b"agy wrote session content")
+        load()
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.stat().st_size, 0)
+
+    async def test_signin_marker_directory_fails_closed(self) -> None:
+        marker, load = await self.signin_marker_layout()
+        marker.unlink()
+        marker.mkdir()
+        with self.assertRaises(ProviderAdapterError) as caught:
+            load()
+        self.assertEqual(caught.exception.code, "agy_security_artifact_invalid")
 
     async def first_turn_in_own_root(self, scenario):
         scenario_root = self.root / f"version-{scenario}"
@@ -1338,7 +1441,7 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_faults_fail_before_user_stdin_and_timeout_process_is_reaped(self) -> None:
         scenarios = {
-            # bad_version stamps the next minor (1.6.0), one above the newest
+            # bad_version stamps the next minor (1.7.0), one above the newest
             # accepted line, so the fail-closed boundary stays under test.
             "bad_version": "agy_version_unsupported",
             "version_stderr": "agy_version_failed",

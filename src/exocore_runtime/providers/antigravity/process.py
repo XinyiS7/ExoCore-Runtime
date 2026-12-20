@@ -727,7 +727,7 @@ class AgyProcessSupervisor:
             if match is None:
                 raise ProviderAdapterError("agy_version_invalid", fatal_generation=True)
             major, minor, patch = (int(part) for part in match.groups())
-            # Compatibility envelope: >=1.5.13,<1.6. The floor is set by the
+            # Compatibility envelope: >=1.5.13,<1.7. The floor is set by the
             # 1.5.13 changelog: after an internal retry the result status is
             # SUCCESS, so any other status can be read as a failed turn
             # (XinyiS7/ExoCore#80). Earlier lines are rejected rather than
@@ -739,9 +739,13 @@ class AgyProcessSupervisor:
             # preflight, text-turn, tool-turn, tool-failure and resume-identity
             # replay against the official CLI. 1.4.x and 1.5.x were opened on
             # Alicia's live official-CLI upgrades (XinyiS7/ExoCore#64 and #104)
-            # instead of new captures. Minor boundaries stay fail-closed: the
-            # next minor (1.6.x) is rejected until it is verified again.
-            if (major, minor, patch) < (1, 5, 13) or (major, minor) >= (1, 6):
+            # instead of new captures. 1.6.x was opened by XinyiS7/ExoCore#178
+            # on zero-turn isolated-profile evidence, a changelog cross-check
+            # and Alicia's live walkthrough, also without a new capture; it
+            # needs the generation-profile sign-in marker written by the
+            # adapter. Minor boundaries stay fail-closed: the next minor
+            # (1.7.x) is rejected until it is verified again.
+            if (major, minor, patch) < (1, 5, 13) or (major, minor) >= (1, 7):
                 raise ProviderAdapterError("agy_version_unsupported", fatal_generation=True)
             models_stdout = await self._run_bounded(
                 (*self.config.command_prefix, "models"),

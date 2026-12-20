@@ -162,6 +162,15 @@ def quota_retry_marker() -> Path:
     return Path(raw)
 
 
+def signed_out_1_6(scenario):
+    # AGY 1.6.x treats a profile without this empty marker under
+    # USERPROFILE as signed out (XinyiS7/ExoCore#178 Gate 0).
+    if scenario != "version_1_6_1":
+        return False
+    profile = Path(os.environ["USERPROFILE"])
+    return not (profile / ".gemini" / "antigravity-unified-session").is_file()
+
+
 def main():
     scenario = os.environ.get("FAKE_AGY_SCENARIO", "normal")
     if "--version" in sys.argv:
@@ -193,17 +202,24 @@ def main():
             # The production CLI line at XinyiS7/ExoCore#80 CP1.
             print("1.5.19")
             return 0
+        if scenario == "version_1_6_1":
+            # The production CLI line at XinyiS7/ExoCore#178.
+            print("1.6.1")
+            return 0
         if scenario == "bad_version":
             # Stamps the first version outside the accepted envelope. The gate
             # is an exclusive minor bound, so this must stay one minor above
-            # the newest accepted line (1.5.x -> 1.6.0).
-            print("1.6.0")
+            # the newest accepted line (1.6.x -> 1.7.0).
+            print("1.7.0")
             return 0
         # The envelope floor: the first line whose retried turn ends SUCCESS.
         print("1.5.13")
         return 0
     if "models" in sys.argv:
         evidence("models", argv=sys.argv[1:], cwd=os.getcwd())
+        if signed_out_1_6(scenario):
+            print("Please sign in to view available models", file=sys.stderr)
+            return 1
         if scenario == "models_missing":
             return 7
         if scenario == "models_progress_stderr":
@@ -229,6 +245,9 @@ def main():
         return 0
     if argument_value("-p") == "/quota":
         evidence("quota", argv=sys.argv[1:], cwd=os.getcwd())
+        if signed_out_1_6(scenario):
+            print("Please sign in to view quota", file=sys.stderr)
+            return 1
         if scenario == "auth_missing":
             return 7
         if scenario == "quota_stderr":
