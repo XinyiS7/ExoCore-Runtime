@@ -62,7 +62,7 @@
 - 不接入 1.6.x 新增的 `agy server`、`--hub`、Agent View、`agy acp`、Agent Plugins 1.1.0。
 - 不加版本分支（例如"1.6 走 A、1.5 走 B"）。
 - 不改 #80 的错误可见性。前端的通用失败文案仍归 #80。
-- 不新增 fixture capture（见 D1）。
+- 不新增 fixture capture（D1，Alicia 已裁定）。
 
 ### 4.3 停手条件（施工中或真机走查中，只要命中任意一条就停下，向 Solaire 和 Alicia 报告，不顺手适配）
 
@@ -124,11 +124,7 @@ AGY 内部 retry 无法在受控条件下诱发，所以不单列。若走查期
 
 ## 8. 待决
 
-- **D1 是否新增 1.6.1 脱敏 capture fixture**：
-  - Issue 原文写的是"只保存脱敏的结构化 fixture"。
-  - #64 / #104 的惯例，以及 Alicia 2026-10-16 的裁定，都是不做 capture，由她自己发消息验证。
-  - 本 Plan 按惯例不做：解析器对漂移 fail closed，真机矩阵本身就是检测器。
-  - 如果 Alicia 要求留 fixture，再单列一步：用 R1 / R5 的 NDJSON 脱敏落盘，replay 用例只断言结构。
+- **D1 不新增 capture fixture（Alicia 2026-12-20 已裁定）**：Issue 原文"只保存脱敏的结构化 fixture"一句作废。真机验证只按 §6.3 由 Alicia 走查；"现有 fixture replay"指原样跑仓库里已有的回放用例，不录新样本。
 - **D2 顺序**：选择"先合入、再走查、不通过就 revert"，而不是"走查前先在 worktree 起 Runtime"。理由有两点：
   - Runtime 现在已经完全不可用，提前合入不会扩大风险。
   - `run-runtime` 以 `python -m exocore_runtime` 从主目录导入代码，要从 worktree 起服务就得临时改 alias 或 PYTHONPATH，这是额外的部署面。
