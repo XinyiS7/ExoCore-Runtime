@@ -1,7 +1,7 @@
 # AGY 1.6.x 兼容门禁放宽
 
 > Issue：XinyiS7/ExoCore#178（P1 · area:runtime · bug）
-> 状态：草案，待 Solaire review
+> 状态：Reviewed / Frozen — 待 Alicia 施工授权
 > 分支 / worktree：`issue178-agy-1-6` / `ExoCore-Runtime-wt-issue178`（基线 `e152134`）
 > 范围：只改 ExoCore-Runtime。不改 ExoCore / Desktop，不改 wire 契约，也不改 `RUNTIME_CAPABILITIES`。
 
@@ -143,7 +143,7 @@ AGY 内部 retry 无法在受控条件下诱发，所以不单列。若走查期
 - **命中 wire / ExoCore 改动的停手条件时**：本单不续修，改走双仓锁步部署（无 active turn、Runtime 先启动），另行冻结契约。
 - **#173**：#173 stage A 已合入 ExoCore main（`93c765b0`），它要求的 Runtime 冒烟就是 R4。R4 通过后，结果可同时回报给 #173 的验收方。
 
-## 8. 待决
+## 8. 已决事项
 
 - **D1 不新增 capture fixture（Alicia 2026-12-20 已裁定）**：Issue 原文"只保存脱敏的结构化 fixture"一句作废。真机验证只按 §6.3 由 Alicia 走查；"现有 fixture replay"指原样跑仓库里已有的回放用例，不录新样本。
 - **D2 顺序**：选择"先合入、再走查、不通过就 revert"，而不是"走查前先在 worktree 起 Runtime"。理由有两点：
