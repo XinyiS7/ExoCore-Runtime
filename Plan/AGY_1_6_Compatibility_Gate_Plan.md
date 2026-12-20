@@ -86,10 +86,14 @@ Gate 0 另外查出一处 changelog 没写的变化：1.6.x 判断是否已登�
    - 信封改为 `>=1.5.13,<1.7`，证据口径加一句"1.6.x 依据 #178 的零回合事实与真机矩阵放行"；
    - 记录 1.6.x 的登录标记要求和它的安全边界（见第 6 项）。
 6. **登录标记（D3）**：`adapter.py` 中现有的 profile security artifact 接缝。
-   - **创建**：`_restore_security_artifacts` 每次 prepare 都会执行，在这里创建 `profile/.gemini/antigravity-unified-session`，内容为 0 字节。
-     - 写法与同处的 `hooks.json` 一样，每次都重写，所以缺失或非空时 prepare 会自行修复，已有 generation 在下一次 prepare 时也会补上；
-     - 若该路径是目录、symlink、junction 或 reparse point，以 `agy_security_artifact_invalid` fail closed。
-   - **校验**：`_verify_security_artifacts` 在 prepare 末尾和 resume 路径上执行。把该路径加进 `controlled_paths` 的链接检查，并要求它是普通文件、大小为 0，否则 `agy_security_artifact_invalid`。不另建平行校验。
+   - **创建**：在 `_restore_security_artifacts` 里用现有的 `_atomic_write_bytes(path, b"")` 写 `profile/.gemini/antigravity-unified-session`。它先在同目录写临时文件，再用 `os.replace` 替换。
+     - 与同处的 `hooks.json` 一样每次都重写，所以下面三种情况都会自愈成 Runtime 拥有的普通 0 字节文件：标记缺失、标记是非空普通文件、标记文件本身是 symlink。替换只作用在链接本身，不跟随链接读写真实目标；
+     - 已有 generation 在下一次 prepare 时会补上标记；
+     - `profile/.gemini` 等受控父目录沿用现有的 reparse fail-closed；
+     - 标记路径是目录，或原子替换失败时，捕获 `OSError` 并统一映射为 `agy_security_artifact_invalid`，不能把原始 `OSError` 漏出去。
+   - **校验**：`_verify_security_artifacts` 只检查最终状态：存在、是普通文件、不是 reparse、大小为 0，否则 `agy_security_artifact_invalid`。
+     - 链接检查沿用现有的 `controlled_paths`，不另建平行校验；
+     - 调用链：首次建立 generation，以及每轮 `prepare_turn` → `_load_layout`，都是先 restore 再 verify。
    - **删除**：retire 删除整个 generation root，标记随之删除，不需要额外处理。
    - **版本**：对所有当前支持的版本一律创建，不加 1.5 / 1.6 分支。
    - **安全边界**：
@@ -143,17 +147,22 @@ Gate 0 另外查出一处 changelog 没写的变化：1.6.x 判断是否已登�
 
 - 版本门禁相关用例：低于下限拒绝；1.5.13、1.5.19、1.6.1 接受；1.7.0 在用户 stdin 之前拒绝（`startup_faults`）。
 - 登录标记：
-  - prepare 之后，标记存在、是普通文件、大小为 0；
-  - 标记被删除或被写成非空后，再 prepare 会修复成 0 字节，verify 通过。这与 `hooks.json` 的修复语义一致；
-  - 标记位置被换成目录，或换成 symlink / junction 时，prepare / verify 以 `agy_security_artifact_invalid` fail closed（symlink 在 Windows 无权限时按现有惯例 skip）；
-  - fake `version_1_6_1` 直接调用 `models`，不带标记时退出 1；完整 adapter 路径下 preflight 通过。这证明测的是登录效果，不只是文件存在；
-  - 隔离环境：沿用 fake spawn evidence 记录的 `home` / `userprofile`，断言它们是 generation profile，而不是真实 HOME。
+  1. 认证语义：直接调用 fake `version_1_6_1`，使用临时 `USERPROFILE`。没有标记时，`models` 和 `/quota` 表现为未登录；放入空标记后，两者都能通过生产解析器；
+  2. 完整 adapter 路径：prepare 创建标记，1.6.1 的 preflight 通过；
+  3. 在下一次 prepare 之前删除标记，或把它写成非空普通文件，下一次 prepare 都会自愈，最终是普通文件、大小为 0；
+  4. 在标记位置放一个普通目录，prepare 以受控的 `agy_security_artifact_invalid` 失败。Windows 上必跑，不依赖 symlink 权限；
+  5. 隔离环境：沿用 fake spawn evidence 记录的 `home` / `userprofile`，断言它们是 generation profile，而不是真实 HOME。
+  - 不做以下两类测试：
+    - 让完整 adapter 绕过 restore / verify、在缺标记的状态下一路走到 `models` 才失败：真实路径不存在这种状态；
+    - 专门针对标记文件 symlink / junction 的测试：父目录已有 reparse 守卫，文件 symlink 会被原子替换自愈。
 - 既有 fixture replay：`tests/unit/test_ndjson*` 和 adapter 中的 fixture 回放用例原样跑，不改动。
 - 变异检查各一次，脚本按次数断言、精确替换一处：
   1. 上限退回 `(1, 6)` → 1.6.1 接受用例转红；
   2. 上限放到 `(1, 8)` → `bad_version`（1.7.0）用例转红；
-  3. 去掉 `_restore_security_artifacts` 中创建标记的那一行 → 1.6.1 接受用例和标记存在用例转红；
-  4. 去掉 verify 中对大小为 0 的检查 → 非空标记相关的 verify 用例转红。
+  3. 去掉 `_restore_security_artifacts` 中创建标记的那一行 → 完整 adapter 和 prepare 用例转红；
+  4. 把标记写入内容从 `b""` 改成 `b"x"` → 最终大小为 0 的断言转红。
+
+  不拿"去掉 verify 的大小检查"做变异：restore 之后紧接 verify，单独出现非空标记再进 verify 的状态在真实路径里不会发生。
 - `git diff --check`。
 - Runtime 全量回归由验收方按 diff 判断是否需要、如何跑，施工方不代跑。
 
@@ -168,6 +177,11 @@ Gate 0 另外查出一处 changelog 没写的变化：1.6.x 判断是否已登�
 | R3 | Helium（`gemini-helium-*`）一条文本消息 | `done` |
 | R4 | 让 agent 调用 `personal_skill(action="validate", ...)`（#173 冒烟） | 观察到该工具 `DONE`（投影为 `tool_completed`），回合 `done` |
 | R5 | 让 agent 读取一个不存在的文件，制造工具失败 | 观察到该工具 `ERROR`（投影为 `tool_error`），回合仍 `done` |
+
+**标记不变门禁**：
+- 什么时候查：R1 完成后、R2 开始前，以及 R2 完成后，砚各查一次该 generation profile 里的标记，必须仍是普通文件、大小为 0。只看元数据，不读内容（大小本来就是 0）。
+- 为什么要在这两个时间点查：下一次 prepare 会把标记自愈，所以必须赶在自愈之前查，才能抓到"零回合不写、真实回合却往标记里写会话内容"这一情况。
+- 查出问题怎么办：若发现标记被 AGY 删除、改写或写入内容，命中 §4.3 停手条件。
 
 R4 / R5 只有实际观察到目标工具调用才算完成这一关。如果模型没有调用工具，这一轮不判 PASS 也不判 FAIL：换更明确的指令重发。两项选的都是只读、无副作用的动作。
 
@@ -200,7 +214,7 @@ AGY 内部 retry 无法在受控条件下诱发，所以不单列。若走查期
   - Runtime 现在已经完全不可用，提前合入不会扩大风险。
   - `run-runtime` 以 `python -m exocore_runtime` 从主目录导入代码，要从 worktree 起服务就得临时改 alias 或 PYTHONPATH，这是额外的部署面。
 - **D3 1.6.x 登录标记（Alicia 2026-12-20 批准最小方案）**：
-  - Runtime 在每个 generation 隔离 profile 里自己创建 `.gemini/antigravity-unified-session`，作为 Runtime 拥有的 security artifact：普通 0 字节文件，prepare 创建，resume / verify 校验，retire 时随 generation root 一起删除；
+  - Runtime 在每个 generation 隔离 profile 里自己创建 `.gemini/antigravity-unified-session`，作为 Runtime 拥有的 security artifact：普通 0 字节文件，每轮先 restore（原子重写、自愈）再 verify（校验最终状态），retire 时随 generation root 一起删除；
   - 不读取或复制真实 HOME 的文件，不复制账号、token 或凭据，OAuth 仍由 Windows 凭据管理器的 `gemini:antigravity-unified` 持有；
   - `HOME`、`USERPROFILE`、`AppData`、`XDG_*`、`TEMP` 继续全部隔离；
   - AGY 仍然只加载 Runtime 生成的 profile、prompt、hooks 和 MCP 配置。
