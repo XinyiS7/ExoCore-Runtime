@@ -1,7 +1,7 @@
 # AGY 1.6.x 兼容门禁放宽
 
 > Issue：XinyiS7/ExoCore#178（P1 · area:runtime · bug）
-> 状态：Revision 2 — 待 Solaire 复审（Gate 0 发现 1.6.x 登录发现变化后扩展，D3）
+> 状态：Reviewed / Frozen — 待 Alicia 施工授权（Revision 2：Gate 0 发现 1.6.x 登录发现变化后扩展，D3）
 > 分支 / worktree：`issue178-agy-1-6` / `ExoCore-Runtime-wt-issue178`（基线 `e152134`）
 > 范围：只改 ExoCore-Runtime。不改 ExoCore / Desktop，不改 wire 契约，也不改 `RUNTIME_CAPABILITIES`。
 
