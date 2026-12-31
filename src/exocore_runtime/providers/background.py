@@ -39,7 +39,6 @@ class BackgroundPolicy:
 
     tools_mode: str
     relay_token: str | None = field(default=None, repr=False)
-    allow_native_read_file: bool = False
 
     @property
     def has_tools(self) -> bool:
@@ -54,42 +53,30 @@ def write_background_policy(root: Path, spec: BackgroundExecutionSpec) -> Backgr
     root.mkdir(parents=True, exist_ok=True)
     store = CanonicalControlStore(root)
     store.write_canonical(
-        BACKGROUND_EXECUTION_NAME,
-        json.dumps(
-            {
-                "tools_mode": spec.tools_mode,
-                "allow_native_read_file": spec.allow_native_read_file,
-            }
-        ),
+        BACKGROUND_EXECUTION_NAME, json.dumps({"tools_mode": spec.tools_mode})
     )
     if spec.tools_mode == "relay_only":
         store.write_canonical(
             RELAY_AUTH_NAME,
             json.dumps({"relay_url": spec.relay_url, "relay_token": spec.relay_token}),
         )
-    return _policy_of(spec)
-
-
-def _policy_of(spec: BackgroundExecutionSpec) -> BackgroundPolicy:
-    return BackgroundPolicy(
-        spec.tools_mode, spec.relay_token, spec.allow_native_read_file
-    )
+    return BackgroundPolicy(spec.tools_mode, spec.relay_token)
 
 
 def load_background_policy(root: Path) -> BackgroundPolicy:
     store = CanonicalControlStore(root)
     try:
-        mode = json.loads(store.read_canonical(BACKGROUND_EXECUTION_NAME))
-        if mode["tools_mode"] == "none":
+        tools_mode = json.loads(store.read_canonical(BACKGROUND_EXECUTION_NAME))["tools_mode"]
+        if tools_mode == "none":
             return BackgroundPolicy("none")
         auth = json.loads(store.read_canonical(RELAY_AUTH_NAME))
-        spec = BackgroundExecutionSpec(**mode, **auth)
+        spec = BackgroundExecutionSpec(tools_mode=tools_mode, **auth)
     except (ValueError, KeyError, TypeError):
         # ``ValidationError`` is a ``ValueError``; its text could quote the token.
         raise ProviderAdapterError(
             "background_policy_invalid", fatal_generation=True
         ) from None
-    return _policy_of(spec)
+    return BackgroundPolicy(spec.tools_mode, spec.relay_token)
 
 
 def require_background_identity(
@@ -107,7 +94,7 @@ def require_background_identity(
             system_instructions_digest=generation.system_instructions_sha256,
             project_rules_digest=rules_digest if isinstance(rules_digest, str) else None,
             background_execution_digest=background_execution_identity_digest(
-                policy.tools_mode, policy.allow_native_read_file
+                policy.tools_mode
             ),
         )
         != generation.identity_hash

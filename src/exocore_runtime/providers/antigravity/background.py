@@ -37,14 +37,8 @@ BACKGROUND_NATIVE_DENIES = (
 
 
 def render_background_agent_markdown(
-    agent_name: str,
-    system_instructions: str,
-    project_rules: str | None,
-    *,
-    allow_native_read_file: bool = False,
+    agent_name: str, system_instructions: str, project_rules: str | None
 ) -> str:
-    # The agent tool id is ``view_file``; its permission namespace is ``read_file``.
-    tools = "[view_file]" if allow_native_read_file else "[]"
     body = system_instructions.strip()
     if project_rules is not None:
         body += f"\n\n{PROJECT_RULES_HEADING}\n\n{project_rules}"
@@ -52,7 +46,7 @@ def render_background_agent_markdown(
         "---\n"
         f"name: {agent_name}\n"
         "description: ExoCore generation-private background agent.\n"
-        f"tools: {tools}\n"
+        "tools: []\n"
         "excludeDefaultComponents: true\n"
         "---\n"
         f"{body}\n"
@@ -64,9 +58,6 @@ def background_settings(policy: BackgroundPolicy) -> dict[str, object]:
     deny = list(BACKGROUND_NATIVE_DENIES)
     if not policy.has_tools:
         deny.append("mcp(*)")
-    if policy.allow_native_read_file:
-        deny.remove("read_file(*)")
-        allow.append("read_file(*)")
     return {
         "modelProvider": "account_default",
         "permissions": {"allow": allow, "deny": deny},
