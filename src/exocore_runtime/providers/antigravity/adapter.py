@@ -831,7 +831,10 @@ class AntigravityAdapter:
         metadata_path = root / "generation.json"
         agent_name = generation_agent_name(binding_id)
         agent_markdown = render_background_agent_markdown(
-            agent_name, spec.system_instructions, spec.project_rules
+            agent_name,
+            spec.system_instructions,
+            spec.project_rules,
+            allow_native_read_file=spec.background_execution.allow_native_read_file,
         )
         identity_hash = generation_identity(spec)
         expected: dict[str, object] = {
@@ -850,7 +853,8 @@ class AntigravityAdapter:
             ).hexdigest(),
             "project_rules_sha256": project_rules_identity_digest(spec.project_rules),
             "background_execution_sha256": background_execution_identity_digest(
-                spec.background_execution.tools_mode
+                spec.background_execution.tools_mode,
+                spec.background_execution.allow_native_read_file,
             ),
         }
         if metadata_path.exists():

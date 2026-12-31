@@ -102,6 +102,29 @@ class BackgroundContractTests(unittest.TestCase):
             3,
         )
 
+    def test_native_read_file_is_an_agy_relay_option(self) -> None:
+        reading = {**RELAY, "allow_native_read_file": True}
+
+        def build(background, kind="antigravity"):
+            return GenerationSpec(
+                runtime_kind=kind,
+                bootstrap_fingerprint="b",
+                system_instructions="s",
+                background_execution=background,
+            )
+
+        self.assertNotEqual(
+            generation_identity(build(reading)), generation_identity(build(RELAY))
+        )
+        self.assertEqual(
+            generation_identity(build({**RELAY, "allow_native_read_file": False})),
+            generation_identity(build(RELAY)),
+        )
+        with self.assertRaises(ValidationError):
+            build(reading, "pi")
+        with self.assertRaises(ValidationError):
+            build({"tools_mode": "none", "allow_native_read_file": True})
+
     def test_token_stays_out_of_repr(self) -> None:
         self.assertNotIn(TOKEN, repr(spec(RELAY)))
 

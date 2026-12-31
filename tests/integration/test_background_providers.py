@@ -186,6 +186,25 @@ class AgyBackgroundTests(_ProviderCase):
         self.assert_token_only_in_auth_file(root)
         await self.assert_collected(binding, root)
 
+    async def test_wakeup_reading_opens_only_the_file_reader(self) -> None:
+        binding = await self.ensure({**RELAY, "allow_native_read_file": True})
+        for first in (True, False):
+            events = await self.run_turn(binding, TOOLS, first=first)
+            self.assertEqual(events[-1].event_type, "done")
+        root = self.generation_root(binding)
+        agent = root.joinpath(
+            "profile", ".gemini", "config", "agents", generation_agent_name(str(binding)), "agent.md"
+        ).read_text("utf-8")
+        self.assertIn("\ntools: [view_file]\n", agent)
+        permissions = self.private_json(root, "antigravity-cli", "settings.json")["permissions"]
+        self.assertEqual(
+            permissions["allow"], ["mcp(exocore-background/*)", "read_file(*)"]
+        )
+        self.assertNotIn("read_file(*)", permissions["deny"])
+        for denied in ("write_file(*)", "command(*)", "read_url(*)", "execute_url(*)"):
+            self.assertIn(denied, permissions["deny"])
+        await self.assert_collected(binding, root)
+
     async def test_tool_free_launch_has_no_mcp_server(self) -> None:
         binding = await self.ensure(NONE)
         self.assertEqual((await self.run_turn(binding, ()))[-1].event_type, "done")

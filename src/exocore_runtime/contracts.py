@@ -139,6 +139,8 @@ class BackgroundExecutionSpec(StrictContract):
     ``none`` exposes no tool at all; ``relay_only`` exposes exactly the turn
     manifest through ExoCore's loopback relay. The relay address and token are
     per-run transport secrets and never enter the generation identity.
+    ``allow_native_read_file`` adds AGY's own file reader to a wakeup, the one
+    route on which staged audio reaches the model.
     """
 
     tools_mode: Literal["none", "relay_only"]
@@ -146,10 +148,13 @@ class BackgroundExecutionSpec(StrictContract):
     relay_token: str | None = Field(
         default=None, min_length=16, max_length=256, repr=False
     )
+    allow_native_read_file: bool = False
 
     @model_validator(mode="after")
     def validate_relay(self) -> "BackgroundExecutionSpec":
         if self.tools_mode == "none":
+            if self.allow_native_read_file:
+                raise ValueError("tool-free background execution cannot read files")
             if self.relay_url is not None or self.relay_token is not None:
                 raise ValueError("tool-free background execution cannot carry a relay")
             return self
@@ -195,6 +200,12 @@ class GenerationSpec(StrictContract):
             raise ValueError("system instructions cannot be blank")
         if self.background_execution is not None and self.tool_policy is not None:
             raise ValueError("background execution cannot carry a foreground tool policy")
+        if (
+            self.background_execution is not None
+            and self.background_execution.allow_native_read_file
+            and self.runtime_kind != "antigravity"
+        ):
+            raise ValueError("native read_file is an AGY-only background option")
         return self
 
 
@@ -272,13 +283,18 @@ def tool_policy_identity_digest(
     ).hexdigest()
 
 
-def background_execution_identity_digest(tools_mode: str | None) -> str | None:
+def background_execution_identity_digest(
+    tools_mode: str | None, allow_native_read_file: bool = False
+) -> str | None:
     """Identity projection of background mode; never covers relay address or token."""
 
     if tools_mode is None:
         return None
+    projection: dict[str, object] = {"tools_mode": tools_mode}
+    if allow_native_read_file:
+        projection["allow_native_read_file"] = True
     canonical = json.dumps(
-        {"tools_mode": tools_mode},
+        projection,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -296,10 +312,11 @@ def generation_identity(spec: GenerationSpec) -> str:
         project_rules_digest=project_rules_identity_digest(spec.project_rules),
         tool_policy_digest=tool_policy_identity_digest(spec.tool_policy),
         background_execution_digest=background_execution_identity_digest(
-            spec.background_execution.tools_mode
-            if spec.background_execution is not None
-            else None
-        ),
+            spec.background_execution.tools_mode,
+            spec.background_execution.allow_native_read_file,
+        )
+        if spec.background_execution is not None
+        else None,
     )
 
 
