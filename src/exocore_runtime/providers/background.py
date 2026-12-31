@@ -7,8 +7,8 @@
   不得进入 identity、argv、日志或 SQLite。
 - 一次性：后台 generation 不重建丢失的元数据、不升级旧声明；对不上即 fatal，由清理 owner 回收。
 - 前台不经过本模块；`tool_policy=None` 的前台语义不因后台而放宽。
-- `native_and_relay` 的工具清单、权限与 work_dir 一律取前台 g045 的那一份，不在后台另写；
-  profile、session、暂存与临时目录仍属本 generation，清理不碰外部 work_dir。
+- `native_and_relay` 的工具清单与权限一律取前台 g045 的那一份，不在后台另写；cwd 与其他两种
+  模式一样是本 generation 的 `workspace`，不用外部 work_dir。随 generation 退役一起清理。
 - 测试：`tests/unit/test_background_execution.py`、`tests/integration/test_background_providers.py`。
 """
 
@@ -50,7 +50,7 @@ class BackgroundPolicy:
 
     @property
     def native(self) -> bool:
-        """The provider's foreground g045 tools, permissions and work_dir apply."""
+        """The provider's foreground g045 tools and permissions apply; cwd does not."""
 
         return self.tools_mode == "native_and_relay"
 
