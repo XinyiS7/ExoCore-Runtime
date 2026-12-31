@@ -67,7 +67,6 @@ from exocore_runtime.providers.attachments import AttachmentStore
 from exocore_runtime.providers.background import (
     BACKGROUND_MCP_SERVER_NAME,
     BackgroundPolicy,
-    background_work_dir,
     load_background_policy,
     pi_tool_name,
     relay_server_launch,
@@ -841,8 +840,6 @@ class PiAdapter:
     def _stage_background(self, binding_id: str, spec: GenerationSpec) -> None:
         assert spec.background_execution is not None
         root = self._generation_root(binding_id)
-        # Refuse before the relay token or any other file is written.
-        background_work_dir(spec.background_execution, root, self.work_dir)
         metadata_path = root / "generation.json"
         prompt = _render_pi_system_prompt(spec.system_instructions, spec.project_rules)
         identity_hash = generation_identity(spec)
@@ -928,7 +925,7 @@ class PiAdapter:
             binding_id=generation.binding_id,
             generation_id=str(metadata["generation_id"]),
             root=root,
-            work_dir=background_work_dir(policy, root, self.work_dir),
+            work_dir=root / "workspace",
             sessions_dir=root / "sessions",
             mailbox_root=root / "mailbox",
             system_prompt_path=system_prompt_path,

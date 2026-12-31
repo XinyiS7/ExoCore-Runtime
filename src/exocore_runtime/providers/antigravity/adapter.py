@@ -76,7 +76,6 @@ from exocore_runtime.providers.antigravity.background import (
 )
 from exocore_runtime.providers.background import (
     BackgroundPolicy,
-    background_work_dir,
     load_background_policy,
     require_background_identity,
     write_background_policy,
@@ -831,8 +830,6 @@ class AntigravityAdapter:
         root = self._generation_root(binding_id)
         metadata_path = root / "generation.json"
         agent_name = generation_agent_name(binding_id)
-        # Refuse before the relay token or any other file is written.
-        background_work_dir(spec.background_execution, root, self.work_dir)
         agent_markdown = render_background_agent_markdown(
             agent_name,
             spec.system_instructions,
@@ -1836,10 +1833,14 @@ class AntigravityAdapter:
         tool_policy: RuntimeToolPolicy | None = None,
         background: BackgroundPolicy | None = None,
     ) -> Path:
-        """AGY process cwd: only the g045 surface may leave the generation root."""
+        """AGY process cwd: only the foreground g045 may leave the generation root.
+
+        A background session always works in its own ``workspace``: drafts last
+        as long as the session and go with it.
+        """
 
         if background is not None:
-            return background_work_dir(background, root, self.work_dir)
+            return root / "workspace"
         if tool_policy is not None and tool_policy.agent_type == "standard":
             return root / "workspace"
         return self.work_dir or root / "workspace"

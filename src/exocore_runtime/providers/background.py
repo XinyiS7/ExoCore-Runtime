@@ -89,18 +89,6 @@ def load_background_policy(root: Path) -> BackgroundPolicy:
     return BackgroundPolicy(spec.tools_mode, spec.relay_token)
 
 
-def background_work_dir(
-    policy: BackgroundPolicy | BackgroundExecutionSpec, root: Path, external: Path | None
-) -> Path:
-    """Process cwd; files a native activity writes must outlive its generation."""
-
-    if policy.tools_mode != "native_and_relay":
-        return root / "workspace"
-    if external is None:
-        raise ProviderAdapterError("background_work_dir_unconfigured", fatal_generation=True)
-    return external
-
-
 def require_background_identity(
     generation: GenerationRecord,
     metadata: dict[str, object],

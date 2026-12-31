@@ -125,12 +125,24 @@ class _ProviderCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(TOKEN, self.evidence.read_text(encoding="utf-8"))
         self.assertNotIn(TOKEN.encode(), self.store.path.read_bytes())
 
-    async def assert_native_needs_a_work_dir(self, tool_policy=None) -> None:
+    async def run_native_with_a_draft(self, binding, root: Path) -> None:
+        """Two turns of one session; a relative-path draft survives in between."""
+
+        draft = root / "workspace" / "notes.md"
+        for first in (True, False):
+            events = await self.run_turn(binding, TOOLS, first=first)
+            self.assertEqual(events[-1].event_type, "done")
+            if first:
+                draft.write_text("draft", encoding="utf-8")
+        self.assertEqual(draft.read_text("utf-8"), "draft")
+
+    async def assert_native_needs_no_external_dir(self, tool_policy=None) -> None:
         self.adapter.work_dir = None
-        with self.assertRaises(ProviderAdapterError) as caught:
-            await self.ensure(NATIVE, tool_policy)
-        self.assertEqual(caught.exception.code, "background_work_dir_unconfigured")
-        self.assertEqual(list(self.root.rglob("relay_auth.json")), [])
+        binding = await self.ensure(NATIVE, tool_policy)
+        self.assertEqual((await self.run_turn(binding, TOOLS))[-1].event_type, "done")
+        cwd = [record["cwd"] for record in self.records() if "cwd" in record][-1]
+        workspace = self.generation_root(binding) / "workspace"
+        self.assertEqual(Path(cwd).resolve(), workspace.resolve())
 
     async def assert_stages_an_original(self, binding, root: Path) -> None:
         """A background generation accepts a mid-turn original, inside its own root."""
@@ -225,14 +237,12 @@ class AgyBackgroundTests(_ProviderCase):
     async def test_native_launch_is_the_foreground_g045_surface_plus_the_relay(self) -> None:
         foreground = await self.ensure(None)
         binding = await self.ensure(NATIVE)
-        for first in (True, False):
-            events = await self.run_turn(binding, TOOLS, first=first)
-            self.assertEqual(events[-1].event_type, "done")
         root = self.generation_root(binding)
+        await self.run_native_with_a_draft(binding, root)
 
         spawns = [record for record in self.records() if record["kind"] == "spawn"]
         self.assertEqual(len(spawns), 1, "both turns must share one process and session")
-        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), self.external.resolve())
+        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), (root / "workspace").resolve())
         self.assertTrue(spawns[0]["has_gh_token"])
         self.assertEqual(Path(spawns[0]["temp"]).resolve(), (root / "tmp").resolve())
         self.assertNotIn("--disable-slash-commands", spawns[0]["argv"])
@@ -254,13 +264,14 @@ class AgyBackgroundTests(_ProviderCase):
 
         await self.assert_stages_an_original(binding, root)
         self.assert_token_only_in_auth_file(root)
+        # Saved on purpose, by absolute path, outside the session.
         product = self.external / "written-by-the-wakeup.md"
         product.write_text("kept", encoding="utf-8")
         await self.assert_collected(binding, root)
         self.assertEqual(product.read_text("utf-8"), "kept")
 
-    async def test_native_without_a_work_dir_is_refused(self) -> None:
-        await self.assert_native_needs_a_work_dir()
+    async def test_native_runs_without_an_external_work_dir(self) -> None:
+        await self.assert_native_needs_no_external_dir()
 
     async def test_tool_free_launch_has_no_mcp_server(self) -> None:
         binding = await self.ensure(NONE)
@@ -379,14 +390,12 @@ class PiBackgroundTests(_ProviderCase):
         foreground = await self.ensure(None, G045_POLICY)
         self.assertEqual((await self.run_turn(foreground, TOOLS))[-1].event_type, "done")
         binding = await self.ensure(NATIVE, G045_POLICY)
-        for first in (True, False):
-            events = await self.run_turn(binding, TOOLS, first=first)
-            self.assertEqual(events[-1].event_type, "done")
         root = self.generation_root(binding)
+        await self.run_native_with_a_draft(binding, root)
 
         front, *spawns = [record for record in self.records() if "argv" in record]
         self.assertEqual(len(spawns), 1, "both turns must share one process and session")
-        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), self.external.resolve())
+        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), (root / "workspace").resolve())
         self.assertEqual(self.extensions(spawns[0]["argv"]), self.extensions(front["argv"]))
         self.assertNotIn("--no-builtin-tools", spawns[0]["argv"])
 
@@ -413,13 +422,14 @@ class PiBackgroundTests(_ProviderCase):
         )
         await self.assert_stages_an_original(binding, root)
         self.assert_token_only_in_auth_file(root)
+        # Saved on purpose, by absolute path, outside the session.
         product = self.external / "written-by-the-wakeup.md"
         product.write_text("kept", encoding="utf-8")
         await self.assert_collected(binding, root)
         self.assertEqual(product.read_text("utf-8"), "kept")
 
-    async def test_native_without_a_work_dir_is_refused(self) -> None:
-        await self.assert_native_needs_a_work_dir(G045_POLICY)
+    async def test_native_runs_without_an_external_work_dir(self) -> None:
+        await self.assert_native_needs_no_external_dir(G045_POLICY)
 
     async def test_a_changed_native_policy_on_disk_is_refused(self) -> None:
         binding = await self.ensure(NATIVE, G045_POLICY)
