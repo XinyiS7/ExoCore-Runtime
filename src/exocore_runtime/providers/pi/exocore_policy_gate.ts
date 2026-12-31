@@ -637,6 +637,26 @@ export function consumeEphemeralMailbox(mailboxRoot: string): string | null {
   }
 }
 
+/**
+ * Allowed tool names of a background generation, or null for a foreground policy.
+ * An unreadable file also yields null: `loadPolicyStrict` then fails the launch.
+ */
+export function loadBackgroundAllowedTools(
+  permissionsPath: string | undefined,
+): Set<string> | null {
+  if (!permissionsPath || !fs.existsSync(permissionsPath)) {
+    return null;
+  }
+  const parsed = loadJsonFile<{ mode?: unknown; allowed_tools?: unknown }>(permissionsPath);
+  if (!parsed || parsed.mode !== "background") {
+    return null;
+  }
+  if (!Array.isArray(parsed.allowed_tools)) {
+    throw new Error("Invalid ExoCore Pi background policy");
+  }
+  return new Set(parsed.allowed_tools.map(String));
+}
+
 export function loadPolicyStrict(permissionsPath: string | undefined): RuntimeToolPolicyJson {
   if (!permissionsPath || !fs.existsSync(permissionsPath)) {
     throw new Error("EXOCORE_PI_PERMISSIONS_PATH is missing or unreadable");

@@ -16,6 +16,7 @@ import {
   executeControlledAppend,
   isWithinRealRoot,
   loadActiveTurnReadRoots,
+  loadBackgroundAllowedTools,
   loadJsonFile,
   loadPolicyStrict,
   resolveStandardPath,
@@ -31,7 +32,8 @@ export default function exocoreExtension(pi: ExtensionAPI): void {
   const mcpStartupWaitMs = Number(process.env.EXOCORE_PI_MCP_STARTUP_WAIT_MS || "15000");
   const mailboxRoot = process.env.EXOCORE_PI_MAILBOX_ROOT;
 
-  const policy = loadPolicyStrict(permissionsPath);
+  const backgroundTools = loadBackgroundAllowedTools(permissionsPath);
+  const policy = backgroundTools === null ? loadPolicyStrict(permissionsPath) : null;
 
   if (mcpConfigPath && fs.existsSync(mcpConfigPath)) {
     const mcpFactory = createMcpExtension({
@@ -83,6 +85,17 @@ export default function exocoreExtension(pi: ExtensionAPI): void {
     mailboxConsumedForTurn = false;
     verifiedAppendCalls.clear();
   });
+
+  if (backgroundTools !== null) {
+    pi.on("tool_call", async (event) =>
+      backgroundTools.has(event.toolName)
+        ? undefined
+        : { block: true, reason: "Tool is not part of this background activity." },
+    );
+  }
+  if (policy === null) {
+    return;
+  }
 
   if (policy.agent_type === "standard") {
     const scopeSection = buildStandardScopeSection(policy);

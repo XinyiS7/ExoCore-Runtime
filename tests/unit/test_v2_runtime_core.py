@@ -140,6 +140,8 @@ class CapabilityPolicyTests(unittest.TestCase):
                 "project_rules",
                 # Issue #153: provider-neutral tier & filesystem boundary policy.
                 "tool_policy",
+                # XinyiS7/ExoCore#191: one-shot background activity mode.
+                "background_execution",
             },
         )
         forbidden = {

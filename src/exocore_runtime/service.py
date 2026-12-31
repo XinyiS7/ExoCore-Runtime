@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import logging
+import sqlite3
 import threading
 from uuid import UUID, uuid4
 
@@ -26,6 +27,7 @@ from exocore_runtime.contracts import (
 from exocore_runtime.errors import (
     CancelUnregisteredError,
     ConflictError,
+    InvalidRequestError,
     ProviderAdapterError,
     ProviderProtocolError,
     RequestRegisteredError,
@@ -37,12 +39,17 @@ from exocore_runtime.providers.base import (
     ProviderCancelReceipt,
     RuntimeProviderAdapter,
 )
-from exocore_runtime.state_store import RequestRecord, RuntimeStateStore
+from exocore_runtime.state_store import (
+    GenerationRecord,
+    RequestRecord,
+    RuntimeStateStore,
+)
 
 
 _NONTERMINAL_TYPES = frozenset(
     {"thinking_delta", "content_delta", "lifecycle", "artifact", "usage"}
 )
+_TEXT_TYPES = frozenset({"thinking_delta", "content_delta"})
 _TERMINAL_TYPES = frozenset({"done", "error"})
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +59,10 @@ _LOGGER = logging.getLogger(__name__)
 MAINTENANCE_WINDOW_WEEKDAY = 0  # Monday
 MAINTENANCE_WINDOW_HOUR = 3
 RETIRED_RETENTION_DAYS = 7
+# Background generations are one-shot (XinyiS7/ExoCore#191): their owner retires
+# them right after the run, so this scan only meets residue.
+BACKGROUND_SCAN_INTERVAL = timedelta(minutes=15)
+BACKGROUND_IDLE_LIMIT = timedelta(minutes=60)
 
 
 @dataclass(frozen=True)
@@ -179,11 +190,15 @@ class RuntimeService:
         if existing is not None:
             if existing.payload_hash != payload_hash:
                 raise ConflictError("request identity is immutable")
+            if generation.is_background:
+                # Its journal has no body, so a replay would read as an empty reply.
+                raise ConflictError("background turns cannot be replayed")
             return
         if generation.status == "retired":
             raise RetiredError("generation is retired")
         if generation.status not in {"starting", "active"}:
             raise ConflictError("generation is not executable")
+        self._validate_tool_manifest(generation, request)
         self._validate_bootstrap_state(generation.bootstrap_sent, request)
         validator = getattr(provider, "validate_turn_request", None)
         if validator is not None:
@@ -605,6 +620,7 @@ class RuntimeService:
             provider,
             arbiter,
             yielded_sequence,
+            live_text_only=generation.is_background,
         ):
             yield event
 
@@ -615,6 +631,8 @@ class RuntimeService:
         provider: RuntimeProviderAdapter,
         arbiter: _RequestArbiter,
         yielded_sequence: int,
+        *,
+        live_text_only: bool,
     ) -> AsyncIterator[RuntimeEvent]:
         binding = str(binding_id)
         request_id = str(request.request_id)
@@ -647,6 +665,17 @@ class RuntimeService:
                     failure_code = "unknown_provider_event"
                     failure_status = "failed"
                     break
+                if live_text_only and provider_event.event_type in _TEXT_TYPES:
+                    # Background text exists only in this stream. It takes no
+                    # durable sequence, so ``yielded_sequence`` stays a journal
+                    # cursor and still finds a cancel arbiter's terminal.
+                    yield self.journal.ephemeral(
+                        binding,
+                        request_id,
+                        provider_event.event_type,
+                        provider_event.payload,
+                    )
+                    continue
                 event = self.journal.append(
                     binding,
                     request_id,
@@ -817,7 +846,10 @@ class RuntimeService:
             raise ConflictError("runtime is shutting down")
         if self._maintenance_task is not None:
             raise ConflictError("maintenance is already running")
-        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+        # Snapshot before the API admits requests: everything in it is left over
+        # from a previous process, and nothing created later can be in it.
+        leftovers = self.store.background_generations()
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop(leftovers))
 
     async def scan_once(self, now: datetime) -> RetiredCleanupSummary:
         """One idempotent delayed-cleanup round over durable retired truth.
@@ -859,13 +891,55 @@ class RuntimeService:
         )
         return summary
 
-    async def _maintenance_loop(self) -> None:
-        """Catch-up scan right after startup, then one round per window."""
+    async def collect_background(self, candidates: list[GenerationRecord]) -> int:
+        """Delete background residue, then converge each row to retired.
 
+        Candidates come from SQLite only, so a row whose staging never finished
+        is collected as well. A failed delete keeps the row a candidate for the
+        next round. Returns how many candidates were fully collected.
+        """
+
+        collected = 0
+        for generation in candidates:
+            provider = self.providers.get(generation.runtime_kind)
+            if provider is None:
+                self._log_cleanup_failure(generation.binding_id, "unsupported_runtime_kind")
+                continue
+            try:
+                await provider.cleanup_background(generation.binding_id)
+                self.store.mark_background_collected(generation.binding_id)
+            except Exception as exc:
+                self._log_cleanup_failure(generation.binding_id, _error_code(exc))
+            else:
+                collected += 1
+        return collected
+
+    async def _maintenance_loop(self, leftovers: list[GenerationRecord]) -> None:
+        """Startup catch-up, then background rounds and the weekly window."""
+
+        await self.collect_background(leftovers)
         await self._maintenance_round()
+        window = next_maintenance_window(datetime.now())
         while True:
-            await self._sleep_until(next_maintenance_window(datetime.now()))
-            await self._maintenance_round()
+            await self._sleep_until(min(window, datetime.now() + BACKGROUND_SCAN_INTERVAL))
+            await self._background_round()
+            if datetime.now() >= window:
+                await self._maintenance_round()
+                window = next_maintenance_window(datetime.now())
+
+    async def _background_round(self) -> None:
+        """A failed read must not kill the loop; the next round retries."""
+
+        try:
+            candidates = self.store.background_generations(
+                idle_since=datetime.now(timezone.utc) - BACKGROUND_IDLE_LIMIT
+            )
+        except sqlite3.Error as exc:
+            _LOGGER.warning(
+                "runtime background generation scan failed code=%s", _error_code(exc)
+            )
+            return
+        await self.collect_background(candidates)
 
     async def _maintenance_round(self) -> None:
         """A scan failure must not kill the loop; only cancellation may."""
@@ -1240,6 +1314,18 @@ class RuntimeService:
             raise ProviderProtocolError("provider observed execution mismatch")
         if expected_session_id is not None and acquired.provider_session_id != expected_session_id:
             raise ProviderAdapterError("resume_identity_mismatch")
+
+    def _validate_tool_manifest(
+        self, generation: GenerationRecord, request: TurnRequest
+    ) -> None:
+        """Only a tool-free background generation may (and must) send no tools."""
+
+        tool_free = False
+        if generation.is_background:
+            provider = self._provider_for_kind(generation.runtime_kind)
+            tool_free = provider.background_tools_mode(generation.binding_id) == "none"
+        if tool_free == bool(request.runtime_mcp_tools):
+            raise InvalidRequestError("turn tool manifest does not match generation mode")
 
     @staticmethod
     def _validate_bootstrap_state(bootstrap_sent: bool, request: TurnRequest) -> None:

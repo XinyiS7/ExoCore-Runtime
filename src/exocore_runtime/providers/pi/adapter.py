@@ -50,6 +50,7 @@ from exocore_runtime.contracts import (
     RuntimeToolPolicy,
     TurnRequest,
     generation_identity,
+    background_execution_identity_digest,
     generation_identity_parts,
     project_rules_identity_digest,
     runtime_mcp_manifest_sha256,
@@ -63,6 +64,15 @@ from exocore_runtime.errors import (
     ProviderAdapterError,
 )
 from exocore_runtime.providers.attachments import AttachmentStore
+from exocore_runtime.providers.background import (
+    BACKGROUND_MCP_SERVER_NAME,
+    BackgroundPolicy,
+    load_background_policy,
+    pi_tool_name,
+    relay_server_launch,
+    require_background_identity,
+    write_background_policy,
+)
 from exocore_runtime.providers.base import (
     ProviderCancelOutcome,
     ProviderCancelReceipt,
@@ -106,6 +116,9 @@ PI_SUPPORTED_ATTACHMENT_MIMES = frozenset(
     }
 )
 _PI_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+# Above ExoCore's own longest tool deadline (90 s drawer), so the tool's real
+# outcome reaches the model; below the 300 s idle limit of a silent turn.
+_BACKGROUND_MCP_TIMEOUT_SECONDS = 240
 
 
 def _extended_delete_path(root: Path) -> str:
@@ -248,6 +261,9 @@ class PiAdapter:
     def stage_generation(self, binding_id: str, spec: GenerationSpec) -> None:
         if spec.runtime_kind != "pi":
             raise ProviderAdapterError("pi_generation_spec_invalid", fatal_generation=True)
+        if spec.background_execution is not None:
+            self._stage_background(binding_id, spec)
+            return
         if spec.tool_policy is None:
             raise ProviderAdapterError("pi_tool_policy_required", fatal_generation=True)
         self._ensure_generation_artifacts(binding_id, spec)
@@ -354,7 +370,12 @@ class PiAdapter:
                 if self._shutting_down:
                     raise ProviderAdapterError("pi_adapter_shutting_down", fatal_generation=True)
                 self._validate_mcp_manifest(request.runtime_mcp_tools, options)
-                layout = self._load_layout(generation, options, request.runtime_mcp_tools)
+                load_layout = (
+                    self._load_background_layout
+                    if generation.is_background
+                    else self._load_layout
+                )
+                layout = load_layout(generation, options, request.runtime_mcp_tools)
                 materialized = AttachmentStore(root).materialize(
                     request_id, request.attachments
                 )
@@ -368,16 +389,20 @@ class PiAdapter:
                 # Always replace the per-turn roots snapshot from an empty base so
                 # stale aliases (e.g. a previous turn's turn_inspections) can never
                 # leak across turns even if a prior unlink failed.
-                self._replace_active_turn_ro_roots(
-                    root,
-                    request_id=request_id,
-                    turn_attachments=attachment_dir,
-                )
+                if layout.background is None:
+                    self._replace_active_turn_ro_roots(
+                        root,
+                        request_id=request_id,
+                        turn_attachments=attachment_dir,
+                    )
 
                 for att in request.attachments:
                     abs_path = materialized[att.artifact_id]
                     ext = ATTACHMENT_EXTENSIONS[att.mime_type]
-                    if layout.tool_policy.agent_type == "standard":
+                    if (
+                        layout.tool_policy is not None
+                        and layout.tool_policy.agent_type == "standard"
+                    ):
                         # Never expose host absolute paths to standard-tier models.
                         display_paths[att.artifact_id] = f"turn_attachments/{att.artifact_id}{ext}"
                     else:
@@ -575,6 +600,12 @@ class PiAdapter:
         lock = await self._artifact_lock(binding_id)
         async with lock:
             await self._cleanup_generation(binding_id, force=True)
+
+    def background_tools_mode(self, binding_id: str) -> str:
+        return load_background_policy(self._generation_root(binding_id)).tools_mode
+
+    async def cleanup_background(self, binding_id: str) -> None:
+        await self.cleanup_retired(binding_id)
 
     async def _cleanup_generation(self, binding_id: str, *, force: bool) -> None:
         await self.supervisor.close_binding(binding_id, force=force)
@@ -805,6 +836,131 @@ class PiAdapter:
             ttl_seconds=self.mailbox_ttl_seconds,
         )
         self._atomic_write_json(metadata_path, metadata)
+
+    def _stage_background(self, binding_id: str, spec: GenerationSpec) -> None:
+        assert spec.background_execution is not None
+        root = self._generation_root(binding_id)
+        metadata_path = root / "generation.json"
+        prompt = _render_pi_system_prompt(spec.system_instructions, spec.project_rules)
+        identity_hash = generation_identity(spec)
+        expected: dict[str, object] = {
+            "schema_version": "v2",
+            "binding_id": binding_id,
+            "runtime_kind": "pi",
+            "bootstrap_fingerprint": spec.bootstrap_fingerprint,
+            "system_instructions_sha256": system_instructions_sha256(
+                spec.system_instructions
+            ),
+            "generation_id": self._generation_id(binding_id, identity_hash),
+            "identity_hash": identity_hash,
+            "system_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "project_rules_sha256": project_rules_identity_digest(spec.project_rules),
+            "background_execution_sha256": background_execution_identity_digest(
+                spec.background_execution.tools_mode
+            ),
+        }
+        if metadata_path.exists():
+            metadata = self._read_json(metadata_path)
+            if any(metadata.get(key) != value for key, value in expected.items()):
+                raise ProviderAdapterError("pi_artifact_identity_mismatch", fatal_generation=True)
+        else:
+            metadata = {**expected, "provider_session_id": None, "session_file": None}
+        self._ensure_directories(root)
+        write_background_policy(root, spec.background_execution)
+        self._atomic_write_text(root / "system_prompt.md", prompt)
+        EphemeralMailbox(
+            root / "mailbox",
+            binding_id=binding_id,
+            generation_id=str(metadata["generation_id"]),
+            ttl_seconds=self.mailbox_ttl_seconds,
+        )
+        self._atomic_write_json(metadata_path, metadata)
+
+    def _load_background_layout(
+        self,
+        generation: GenerationRecord,
+        options: ProcessExecutionOptions,
+        mcp_manifest: tuple[RuntimeMcpTool, ...],
+    ) -> PiGenerationLayout:
+        """Authenticate a one-shot generation; nothing is rebuilt or healed."""
+
+        self._validate_process_options(options)
+        root = self._generation_root(generation.binding_id)
+        metadata = self._read_json(root / "generation.json")
+        self._require_matching_identity_fields(generation, metadata)
+        policy = load_background_policy(root)
+        require_background_identity(generation, metadata, policy)
+        system_prompt_path = root / "system_prompt.md"
+        try:
+            prompt_digest = hashlib.sha256(system_prompt_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ProviderAdapterError("pi_system_prompt_invalid", fatal_generation=True) from exc
+        if prompt_digest != metadata.get("system_prompt_sha256"):
+            raise ProviderAdapterError("pi_system_prompt_invalid", fatal_generation=True)
+        self._ensure_directories(root)
+        permissions_path = root / "permissions.json"
+        self._atomic_write_json(
+            permissions_path,
+            {
+                "mode": "background",
+                "allowed_tools": [pi_tool_name(tool) for tool in mcp_manifest],
+            },
+        )
+        mcp_config_path = root / "mcp_config.json"
+        self._atomic_write_json(
+            mcp_config_path, self._background_mcp_config(root, policy, mcp_manifest)
+        )
+        return PiGenerationLayout(
+            binding_id=generation.binding_id,
+            generation_id=str(metadata["generation_id"]),
+            root=root,
+            work_dir=root / "workspace",
+            sessions_dir=root / "sessions",
+            mailbox_root=root / "mailbox",
+            system_prompt_path=system_prompt_path,
+            system_prompt_sha256=prompt_digest,
+            permissions_path=permissions_path,
+            active_turn_ro_roots_path=root / "active_turn_ro_roots.json",
+            mcp_config_path=mcp_config_path,
+            mcp_log_path=root / "mcp.log",
+            mcp_config_sha256=hashlib.sha256(mcp_config_path.read_bytes()).hexdigest(),
+            tool_policy=None,
+            tool_policy_sha256=str(metadata["background_execution_sha256"]),
+            provider_session_id=metadata.get("provider_session_id"),
+            session_file=self._resolve_session_file(root, metadata, generation),
+            execution_options=options,
+            mcp_tool_names=tuple(tool.name for tool in mcp_manifest),
+            background=policy,
+        )
+
+    def _background_mcp_config(
+        self,
+        root: Path,
+        policy: BackgroundPolicy,
+        mcp_manifest: tuple[RuntimeMcpTool, ...],
+    ) -> dict[str, object]:
+        servers: list[dict[str, object]] = []
+        if policy.has_tools:
+            launch = relay_server_launch(
+                root, python=self.memory_mcp_python, mcp_root=self.memory_mcp_root
+            )
+            servers.append(
+                {
+                    "name": BACKGROUND_MCP_SERVER_NAME,
+                    "source": "exocore-runtime",
+                    "scope": "extension",
+                    "config": {
+                        "type": "stdio",
+                        **launch,
+                        "enabled": True,
+                        "exposure": "hidden",
+                        "toolExposure": {tool.name: "direct" for tool in mcp_manifest},
+                        "timeout": _BACKGROUND_MCP_TIMEOUT_SECONDS,
+                        "description": "ExoCore background activity tools",
+                    },
+                }
+            )
+        return {"servers": servers, "autoEnableCodemode": False, "errors": []}
 
     def _load_layout(
         self,

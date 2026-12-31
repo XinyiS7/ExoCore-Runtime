@@ -31,6 +31,7 @@ RUNTIME_CAPABILITIES = (
     "turn_attachments",
     "runtime_mcp_tool_manifest",
     "generated_artifacts",
+    "background_execution_v1",
 )
 
 
@@ -56,6 +57,9 @@ ATTACHMENT_EXTENSIONS = {
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
 MCP_TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,99}$"
 MAX_RUNTIME_MCP_TOOL_COUNT = 64
+# The ExoCore background tool relay is process-local: loopback, bare origin.
+RELAY_URL_PATTERN = r"^http://127\.0\.0\.1:([1-9][0-9]{3,4})$"
+RELAY_PORT_RANGE = (1024, 65535)
 
 # One generated artifact outcome projection: an opaque reference plus bounded
 # metadata for ``ready``, or a bounded error code for ``failed``. The raw
@@ -129,6 +133,35 @@ class RuntimeToolPolicy(StrictContract):
         return self
 
 
+class BackgroundExecutionSpec(StrictContract):
+    """One-shot background activity mode (XinyiS7/ExoCore#191).
+
+    ``none`` exposes no tool at all; ``relay_only`` exposes exactly the turn
+    manifest through ExoCore's loopback relay. The relay address and token are
+    per-run transport secrets and never enter the generation identity.
+    """
+
+    tools_mode: Literal["none", "relay_only"]
+    relay_url: str | None = Field(default=None, max_length=128)
+    relay_token: str | None = Field(
+        default=None, min_length=16, max_length=256, repr=False
+    )
+
+    @model_validator(mode="after")
+    def validate_relay(self) -> "BackgroundExecutionSpec":
+        if self.tools_mode == "none":
+            if self.relay_url is not None or self.relay_token is not None:
+                raise ValueError("tool-free background execution cannot carry a relay")
+            return self
+        if self.relay_url is None or self.relay_token is None:
+            raise ValueError("relay_only background execution requires a relay")
+        match = re.fullmatch(RELAY_URL_PATTERN, self.relay_url)
+        low, high = RELAY_PORT_RANGE
+        if match is None or not low <= int(match.group(1)) <= high:
+            raise ValueError("relay url must be a bare loopback origin")
+        return self
+
+
 class GenerationSpec(StrictContract):
     schema_version: Literal["v2"] = "v2"
     runtime_kind: RuntimeKind = "fake"
@@ -151,11 +184,17 @@ class GenerationSpec(StrictContract):
     # legacy identity hashes for AGY g045 generations; all standard generations
     # and all Pi generations carry an explicit policy.
     tool_policy: RuntimeToolPolicy | None = Field(default=None, repr=False)
+    # ``None`` is a foreground chat generation and keeps its identity hash.
+    background_execution: BackgroundExecutionSpec | None = Field(
+        default=None, repr=False
+    )
 
     @model_validator(mode="after")
     def validate_system_instructions(self) -> "GenerationSpec":
         if not self.system_instructions.strip():
             raise ValueError("system instructions cannot be blank")
+        if self.background_execution is not None and self.tool_policy is not None:
+            raise ValueError("background execution cannot carry a foreground tool policy")
         return self
 
 
@@ -171,6 +210,8 @@ class GenerationIdentity(StrictContract):
     # None omits the key from the canonical hash payload (legacy AGY g045);
     # present values must be 64-char lowercase hex SHA-256 of canonical JSON.
     tool_policy_sha256: str | None = None
+    # None omits the key (foreground); present for background generations only.
+    background_execution_sha256: str | None = None
 
 
 def system_instructions_sha256(system_instructions: str) -> str:
@@ -231,6 +272,20 @@ def tool_policy_identity_digest(
     ).hexdigest()
 
 
+def background_execution_identity_digest(tools_mode: str | None) -> str | None:
+    """Identity projection of background mode; never covers relay address or token."""
+
+    if tools_mode is None:
+        return None
+    canonical = json.dumps(
+        {"tools_mode": tools_mode},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def generation_identity(spec: GenerationSpec) -> str:
     return generation_identity_parts(
         runtime_kind=spec.runtime_kind,
@@ -240,6 +295,11 @@ def generation_identity(spec: GenerationSpec) -> str:
         ),
         project_rules_digest=project_rules_identity_digest(spec.project_rules),
         tool_policy_digest=tool_policy_identity_digest(spec.tool_policy),
+        background_execution_digest=background_execution_identity_digest(
+            spec.background_execution.tools_mode
+            if spec.background_execution is not None
+            else None
+        ),
     )
 
 
@@ -289,10 +349,11 @@ def generation_identity_parts(
     system_instructions_digest: str,
     project_rules_digest: str | None = None,
     tool_policy_digest: str | None = None,
+    background_execution_digest: str | None = None,
 ) -> str:
     """Recompute a generation identity from durable parts (recovery path).
 
-    The project-rules digest and tool-policy digest are omitted from the
+    The project-rules, tool-policy and background digests are omitted from the
     canonical payload when absent (legacy shape). Present values always
     contribute their digest.
     """
@@ -309,6 +370,8 @@ def generation_identity_parts(
         payload["project_rules_sha256"] = project_rules_digest
     if tool_policy_digest is not None:
         payload["tool_policy_sha256"] = tool_policy_digest
+    if background_execution_digest is not None:
+        payload["background_execution_sha256"] = background_execution_digest
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -390,8 +453,10 @@ class TurnRequest(StrictContract):
     )
     bootstrap_context: dict[str, Any] | None = Field(default=None, repr=False)
     continuity_delta: tuple[ContinuityDeltaTurn, ...] = ()
+    # Emptiness is a mode question the DTO cannot see: only a tool-free
+    # background generation may send none (``RuntimeService.preflight_turn``).
     runtime_mcp_tools: tuple[RuntimeMcpTool, ...] = Field(
-        min_length=1,
+        min_length=0,
         max_length=MAX_RUNTIME_MCP_TOOL_COUNT,
     )
     attachments: tuple[AttachmentManifest, ...] = Field(

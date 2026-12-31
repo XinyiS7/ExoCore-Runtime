@@ -47,7 +47,7 @@ Runtime correctness depends on:
 2. **Bearer alignment** - Django `SUBSCRIPTION_RUNTIME_TOKEN` against Runtime `EXOCORE_RUNTIME_TOKEN`.
 3. **Django authorizes the intended Runtime preset** in `SUBSCRIPTION_RUNTIME_PRESET_ALLOWLIST` (the current local setup authorizes presets 1 and 8).
 4. **Migrations current** - `python.exe manage.py migrate --check --noinput`.
-5. **Exact health contract** - `GET /v2/health` returns `status=ok`, `schema_version=v2`, `protocol=subscription-runtime-v2` and all eight capabilities, in order: `generation_state_only`, `durable_control_events`, `requested_effective_execution`, `strict_session_resume`, `request_journal_replay`, `turn_attachments`, `runtime_mcp_tool_manifest`, `generated_artifacts`.
+5. **Exact health contract** - `GET /v2/health` returns `status=ok`, `schema_version=v2`, `protocol=subscription-runtime-v2` and all nine capabilities, in order: `generation_state_only`, `durable_control_events`, `requested_effective_execution`, `strict_session_resume`, `request_journal_replay`, `turn_attachments`, `runtime_mcp_tool_manifest`, `generated_artifacts`, `background_execution_v1`.
 
 Startup check: `8000` and `8766` free -> migrate check -> start the Runtime -> `curl http://127.0.0.1:8766/v2/health` -> start Django with the matching URL and bearer.
 
@@ -73,11 +73,15 @@ The manifest participates in the turn request fingerprint and process execution 
 
 Django and Runtime must deploy this capability together. With no active turn, stop both services, update both repositories, start Runtime first, verify the exact health capability list, then start Django. A new client with an old Runtime or an old client with a new Runtime fails closed at exact capability/preflight validation before a turn is sent; this checkpoint must not be split-pushed.
 
+### Background execution
+
+`background_execution_v1` is a lockstep capability like the manifest above: ExoCore compares the capability list for equality, so deploy both repositories together. A generation created with `background_execution` runs one ExoCore background activity. `tools_mode=none` launches the CLI without any tool; `relay_only` exposes exactly the turn manifest through ExoCore's loopback relay MCP server. Reply text is streamed once and never stored, so a broken stream cannot be resumed or replayed. Provider files are deleted on retire; leftovers are collected from SQLite at startup and every 15 minutes (idle for 60 minutes without an open request, or retired with files remaining).
+
 ### Turn attachments
 
 Current-turn image, plain-text, WAV, and WebM attachments are staged before send and rendered into the closing current `User` turn of the provider stdin; earlier turns are never replayed.
 
-- Capability is declared by the handshake: `turn_attachments` is part of the exact eight-item `RUNTIME_CAPABILITIES` / `GET /v2/health` list; clients must gate on that exact list instead of any static endpoint table.
+- Capability is declared by the handshake: `turn_attachments` is part of the exact nine-item `RUNTIME_CAPABILITIES` / `GET /v2/health` list; clients must gate on that exact list instead of any static endpoint table.
 - Staging uses an authenticated raw `PUT /v2/generations/{binding_id}/turns/{request_id}/attachments/{artifact_id}`, writing request-scoped opaque `.blob` artifacts under the generation workspace with atomic writes; a request accepts up to 5 files, 20 MiB each and 50 MiB total.
 - Before provider spawn, size and SHA256 are verified for every attachment; PNG, JPEG, and WebP additionally require matching file signatures. Staged artifacts materialize crash-idempotently into the request's attachment directory, and only Runtime-owned absolute paths are projected into the rendered input.
 - `DELETE /v2/generations/{binding_id}/turns/{request_id}/attachments` prunes pre-send staging idempotently; once the request is durably registered, both PUT and DELETE refuse with `request_registered` and leave bytes unchanged.

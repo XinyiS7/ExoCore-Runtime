@@ -37,6 +37,7 @@ from exocore_runtime.contracts import (
     ProviderGeneration,
     TurnRequest,
     generation_identity,
+    background_execution_identity_digest,
     generation_identity_parts,
     project_rules_absent_digest,
     project_rules_identity_digest,
@@ -68,6 +69,17 @@ from exocore_runtime.providers.control import (
     ReservedControlArtifact,
 )
 from exocore_runtime.providers.ephemeral_mailbox import EphemeralMailbox
+from exocore_runtime.providers.antigravity.background import (
+    background_mcp_config,
+    background_settings,
+    render_background_agent_markdown,
+)
+from exocore_runtime.providers.background import (
+    BackgroundPolicy,
+    load_background_policy,
+    require_background_identity,
+    write_background_policy,
+)
 from exocore_runtime.providers.antigravity.process import (
     AgyProcessSupervisor,
     GenerationLayout,
@@ -213,6 +225,9 @@ class AntigravityAdapter:
     def stage_generation(self, binding_id: str, spec: GenerationSpec) -> None:
         if spec.runtime_kind != "antigravity":
             raise ProviderAdapterError("agy_generation_spec_invalid", fatal_generation=True)
+        if spec.background_execution is not None:
+            self._stage_background(binding_id, spec)
+            return
         self._ensure_generation_artifacts(binding_id, spec)
 
     async def stage_attachment(
@@ -290,7 +305,12 @@ class AntigravityAdapter:
                 if self._shutting_down:
                     raise ProviderAdapterError("agy_adapter_shutting_down", fatal_generation=True)
                 self._validate_mcp_manifest(request.runtime_mcp_tools, options)
-                layout = self._load_layout(
+                load_layout = (
+                    self._load_background_layout
+                    if generation.is_background
+                    else self._load_layout
+                )
+                layout = load_layout(
                     generation,
                     options,
                     request.runtime_mcp_tools,
@@ -491,6 +511,12 @@ class AntigravityAdapter:
         lock = await self._artifact_lock(binding_id)
         async with lock:
             await self._cleanup_generation(binding_id, force=True)
+
+    def background_tools_mode(self, binding_id: str) -> str:
+        return load_background_policy(self._generation_root(binding_id)).tools_mode
+
+    async def cleanup_background(self, binding_id: str) -> None:
+        await self.cleanup_retired(binding_id)
 
     async def _cleanup_generation(self, binding_id: str, *, force: bool) -> None:
         """Shared retire/cleanup body; the caller holds the artifact lock.
@@ -798,6 +824,81 @@ class AntigravityAdapter:
             # The success line is emission-gated on the declaration and metadata
             # writes having completed, so a torn upgrade stays unreported.
             self._log_declaration_upgrade(binding_id, upgrade)
+
+    def _stage_background(self, binding_id: str, spec: GenerationSpec) -> None:
+        assert spec.background_execution is not None
+        root = self._generation_root(binding_id)
+        metadata_path = root / "generation.json"
+        agent_name = generation_agent_name(binding_id)
+        agent_markdown = render_background_agent_markdown(
+            agent_name, spec.system_instructions, spec.project_rules
+        )
+        identity_hash = generation_identity(spec)
+        expected: dict[str, object] = {
+            "schema_version": "v2",
+            "binding_id": binding_id,
+            "runtime_kind": "antigravity",
+            "bootstrap_fingerprint": spec.bootstrap_fingerprint,
+            "system_instructions_sha256": system_instructions_sha256(
+                spec.system_instructions
+            ),
+            "agent_name": agent_name,
+            "generation_id": self._generation_id(binding_id, identity_hash),
+            "identity_hash": identity_hash,
+            "agent_markdown_sha256": hashlib.sha256(
+                agent_markdown.encode("utf-8")
+            ).hexdigest(),
+            "project_rules_sha256": project_rules_identity_digest(spec.project_rules),
+            "background_execution_sha256": background_execution_identity_digest(
+                spec.background_execution.tools_mode
+            ),
+        }
+        if metadata_path.exists():
+            metadata = self._read_json(metadata_path)
+            if any(metadata.get(key) != value for key, value in expected.items()):
+                raise ProviderAdapterError(
+                    "agy_artifact_identity_mismatch", fatal_generation=True
+                )
+        else:
+            metadata = {**expected, "provider_session_id": None}
+        policy = write_background_policy(root, spec.background_execution)
+        self._restore_security_artifacts(
+            root, metadata, agent_markdown, None, background=policy
+        )
+        self._atomic_write_json(metadata_path, metadata)
+
+    def _load_background_layout(
+        self,
+        generation: GenerationRecord,
+        options: ProcessExecutionOptions,
+        mcp_manifest: tuple[RuntimeMcpTool, ...],
+    ) -> GenerationLayout:
+        """Authenticate a one-shot generation; nothing is rebuilt or upgraded."""
+
+        self._validate_process_options(options)
+        root = self._generation_root(generation.binding_id)
+        metadata = self._read_json(root / "generation.json")
+        self._require_matching_identity_fields(generation, metadata)
+        policy = load_background_policy(root)
+        require_background_identity(generation, metadata, policy)
+        agent_path = (
+            root / "profile" / ".gemini" / "config" / "agents"
+            / str(metadata["agent_name"]) / "agent.md"
+        )
+        try:
+            agent_bytes = agent_path.read_bytes()
+        except OSError as exc:
+            raise ProviderAdapterError(
+                "agy_custom_agent_invalid", fatal_generation=True
+            ) from exc
+        if hashlib.sha256(agent_bytes).hexdigest() != metadata.get("agent_markdown_sha256"):
+            raise ProviderAdapterError("agy_custom_agent_invalid", fatal_generation=True)
+        self._restore_security_artifacts(
+            root, metadata, agent_bytes.decode("utf-8"), mcp_manifest, background=policy
+        )
+        return self._layout_from_metadata(
+            root, metadata, options, mcp_manifest, background=policy
+        )
 
     def _load_layout(
         self,
@@ -1438,6 +1539,7 @@ class AntigravityAdapter:
         mcp_manifest: tuple[RuntimeMcpTool, ...] | None,
         *,
         tool_policy: RuntimeToolPolicy | None = None,
+        background: BackgroundPolicy | None = None,
     ) -> None:
         binding_id = str(metadata["binding_id"])
         generation_id = str(metadata["generation_id"])
@@ -1476,7 +1578,8 @@ class AntigravityAdapter:
         else:
             workspace.mkdir(parents=True)
         self._require_profile_only_mcp_control(
-            profile, self._process_work_dir(root, tool_policy=tool_policy)
+            profile,
+            self._process_work_dir(root, tool_policy=tool_policy, background=background),
         )
         CanonicalControlStore(root).prepare()
         mailbox = EphemeralMailbox(
@@ -1491,7 +1594,9 @@ class AntigravityAdapter:
         )
         self._atomic_write_json(
             profile / ".gemini" / "antigravity-cli" / "settings.json",
-            self._expected_settings(tool_policy=tool_policy),
+            background_settings(background)
+            if background is not None
+            else self._expected_settings(tool_policy=tool_policy),
         )
         mcp_config_path = profile / ".gemini" / "config" / "mcp_config.json"
         # Generation ensure has no per-turn manifest. It must not erase the
@@ -1500,7 +1605,15 @@ class AntigravityAdapter:
         if mcp_manifest is not None or not mcp_config_path.exists():
             self._atomic_write_json(
                 mcp_config_path,
-                self._expected_mcp_config(binding_id, mcp_manifest or ()),
+                background_mcp_config(
+                    background,
+                    root,
+                    mcp_manifest or (),
+                    python=self.memory_mcp_python,
+                    mcp_root=self.memory_mcp_root,
+                )
+                if background is not None
+                else self._expected_mcp_config(binding_id, mcp_manifest or ()),
             )
         self._atomic_write_text(
             profile / ".gemini" / "config" / "agents" / agent_name / "agent.md",
@@ -1715,10 +1828,13 @@ class AntigravityAdapter:
         root: Path,
         *,
         tool_policy: RuntimeToolPolicy | None = None,
+        background: BackgroundPolicy | None = None,
     ) -> Path:
-        """AGY process cwd: standard is always generation-private; g045 may use work_dir."""
+        """AGY process cwd: only foreground g045 may leave the generation root."""
 
-        if tool_policy is not None and tool_policy.agent_type == "standard":
+        if background is not None or (
+            tool_policy is not None and tool_policy.agent_type == "standard"
+        ):
             return root / "workspace"
         return self.work_dir or root / "workspace"
 
@@ -1824,6 +1940,7 @@ class AntigravityAdapter:
         mcp_manifest: tuple[RuntimeMcpTool, ...],
         *,
         tool_policy: RuntimeToolPolicy | None = None,
+        background: BackgroundPolicy | None = None,
     ) -> GenerationLayout:
         required = (
             "binding_id",
@@ -1839,11 +1956,14 @@ class AntigravityAdapter:
             binding_id=str(metadata["binding_id"]),
             root=root,
             profile=root / "profile",
-            work_dir=self._process_work_dir(root, tool_policy=tool_policy),
+            work_dir=self._process_work_dir(
+                root, tool_policy=tool_policy, background=background
+            ),
             agent_name=str(metadata["agent_name"]),
             provider_session_id=provider_session_id,
             execution_options=options,
             mcp_tool_names=tuple(tool.name for tool in mcp_manifest),
+            background=background,
         )
 
     def _update_provider_session(self, binding_id: str, provider_session_id: str) -> None:

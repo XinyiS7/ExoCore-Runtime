@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from exocore_runtime.contracts import RuntimeEvent
 
@@ -21,6 +22,27 @@ class EventJournal:
 
     def replay(self, binding_id: str, request_id: str) -> list[RuntimeEvent]:
         return self._store.read_events(binding_id, request_id)
+
+    def ephemeral(
+        self,
+        binding_id: str,
+        request_id: str,
+        event_type: str,
+        payload: dict[str, object],
+    ) -> RuntimeEvent:
+        """Redact one live-only event; nothing is stored.
+
+        The sequence is a placeholder: the background output boundary numbers
+        what it actually emits.
+        """
+
+        return RuntimeEvent(
+            binding_id=UUID(binding_id),
+            request_id=UUID(request_id),
+            sequence=1,
+            event_type=event_type,
+            payload=self._redact(payload),
+        )
 
     def append(
         self,

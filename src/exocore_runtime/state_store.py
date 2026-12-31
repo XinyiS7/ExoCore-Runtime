@@ -42,6 +42,11 @@ class GenerationRecord:
     provider_session_id: str | None
     activation_request_id: str | None
     bootstrap_sent: bool
+    execution_mode: str = "foreground"
+
+    @property
+    def is_background(self) -> bool:
+        return self.execution_mode == "background"
 
 
 @dataclass(frozen=True)
@@ -138,6 +143,8 @@ class RuntimeStateStore:
                     bootstrap_sent INTEGER NOT NULL DEFAULT 0 CHECK(bootstrap_sent IN (0, 1)),
                     status TEXT NOT NULL CHECK(status IN ('starting', 'active', 'retired', 'failed')),
                     retired_reason TEXT,
+                    execution_mode TEXT NOT NULL DEFAULT 'foreground'
+                        CHECK(execution_mode IN ('foreground', 'background')),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
@@ -196,6 +203,7 @@ class RuntimeStateStore:
             )
             self._ensure_provider_input_effect_column(connection)
             self._ensure_requested_provider_model_slug_column(connection)
+            self._ensure_execution_mode_column(connection)
             connection.execute(
                 "INSERT OR IGNORE INTO runtime_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -225,8 +233,8 @@ class RuntimeStateStore:
                 """
                 INSERT INTO generations(
                     binding_id, identity_hash, runtime_kind, bootstrap_fingerprint,
-                    system_instructions_sha256, status
-                ) VALUES (?, ?, ?, ?, ?, 'starting')
+                    system_instructions_sha256, execution_mode, status
+                ) VALUES (?, ?, ?, ?, ?, ?, 'starting')
                 """,
                 (
                     binding_id,
@@ -234,6 +242,7 @@ class RuntimeStateStore:
                     spec.runtime_kind,
                     spec.bootstrap_fingerprint,
                     instructions_hash,
+                    "background" if spec.background_execution is not None else "foreground",
                 ),
             )
             row = connection.execute(
@@ -307,6 +316,7 @@ class RuntimeStateStore:
         ``cutoff`` must be timezone-aware and is projected onto the same UTC
         text format SQLite's ``CURRENT_TIMESTAMP`` writes. The comparison is
         inclusive, so a generation retired exactly ``cutoff`` is a candidate.
+        Background rows have their own, much shorter collection rule.
         """
 
         if cutoff.tzinfo is None:
@@ -316,10 +326,45 @@ class RuntimeStateStore:
             rows = connection.execute(
                 """
                 SELECT * FROM generations
-                WHERE status = 'retired' AND updated_at <= ?
+                WHERE status = 'retired' AND execution_mode = 'foreground'
+                    AND updated_at <= ?
                 ORDER BY updated_at, binding_id
                 """,
                 (cutoff_text,),
+            ).fetchall()
+        return [self._generation_from_row(row) for row in rows]
+
+    def background_generations(
+        self, *, idle_since: datetime | None = None
+    ) -> list[GenerationRecord]:
+        """Background cleanup candidates, from SQLite alone.
+
+        ``idle_since=None`` returns every background row: right after startup no
+        owner of one can still exist. Otherwise a row must be retired (its files
+        may have survived a failed delete) or have no open request and no
+        activity after ``idle_since``. ``ephemeral_gc`` marks a row whose files
+        are proven gone, so it is never a candidate again.
+        """
+
+        query = (
+            "SELECT * FROM generations AS g WHERE g.execution_mode = 'background' "
+            "AND g.retired_reason IS NOT 'ephemeral_gc'"
+        )
+        parameters: tuple[object, ...] = ()
+        if idle_since is not None:
+            if idle_since.tzinfo is None:
+                raise ValueError("background idle cutoff must be timezone-aware")
+            cutoff = idle_since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            query += """
+                AND (g.status = 'retired' OR (g.updated_at <= ? AND NOT EXISTS (
+                    SELECT 1 FROM requests AS r WHERE r.binding_id = g.binding_id
+                        AND (r.status IN ('prepared', 'sent') OR r.updated_at > ?)
+                )))
+            """
+            parameters = (cutoff, cutoff)
+        with self._read_connection() as connection:
+            rows = connection.execute(
+                query + " ORDER BY g.updated_at, g.binding_id", parameters
             ).fetchall()
         return [self._generation_from_row(row) for row in rows]
 
@@ -349,6 +394,17 @@ class RuntimeStateStore:
                     "SELECT * FROM generations WHERE binding_id = ?", (binding_id,)
                 ).fetchone()
             return self._generation_from_row(row), changed
+
+    def mark_background_collected(self, binding_id: str) -> None:
+        """Converge one background row after its files are proven gone."""
+
+        self.retire_generation(binding_id, "ephemeral_gc")
+        with self._transaction() as connection:
+            connection.execute(
+                "UPDATE generations SET retired_reason = 'ephemeral_gc' "
+                "WHERE binding_id = ? AND execution_mode = 'background'",
+                (binding_id,),
+            )
 
     def terminalize_open_requests_for_shutdown(self) -> int:
         with self._transaction() as connection:
@@ -874,6 +930,21 @@ class RuntimeStateStore:
             )
 
     @staticmethod
+    def _ensure_execution_mode_column(connection: sqlite3.Connection) -> None:
+        """Every generation stored before background mode existed is foreground."""
+
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(generations)").fetchall()
+        }
+        if "execution_mode" not in columns:
+            connection.execute(
+                "ALTER TABLE generations ADD COLUMN execution_mode TEXT NOT NULL "
+                "DEFAULT 'foreground' "
+                "CHECK(execution_mode IN ('foreground', 'background'))"
+            )
+
+    @staticmethod
     def _canonical_payload(payload: dict[str, object]) -> str:
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -889,6 +960,7 @@ class RuntimeStateStore:
             provider_session_id=row["provider_session_id"],
             activation_request_id=row["activation_request_id"],
             bootstrap_sent=bool(row["bootstrap_sent"]),
+            execution_mode=row["execution_mode"],
         )
 
     @staticmethod

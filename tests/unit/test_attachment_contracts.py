@@ -179,11 +179,12 @@ class AttachmentContractTests(unittest.TestCase):
 
     def test_capability_revision_includes_manifest_after_turn_attachments(self):
         self.assertEqual(
-            RUNTIME_CAPABILITIES[-3:],
+            RUNTIME_CAPABILITIES[-4:],
             (
                 "turn_attachments",
                 "runtime_mcp_tool_manifest",
                 "generated_artifacts",
+                "background_execution_v1",
             ),
         )
         self.assertEqual(RUNTIME_CAPABILITIES.count("runtime_mcp_tool_manifest"), 1)
@@ -210,8 +211,8 @@ class AttachmentContractTests(unittest.TestCase):
                 )
         with self.assertRaises(ValidationError):
             self.request(runtime_mcp_tools=(tool, tool))
-        with self.assertRaises(ValidationError):
-            self.request(runtime_mcp_tools=())
+        # Emptiness depends on the generation mode: ``RuntimeService.preflight_turn``.
+        self.assertEqual(self.request(runtime_mcp_tools=()).runtime_mcp_tools, ())
         with self.assertRaises(ValidationError):
             self.request(
                 runtime_mcp_tools=tuple(

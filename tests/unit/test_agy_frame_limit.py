@@ -50,7 +50,7 @@ class BetweenTurnOutputTests(unittest.TestCase):
             command_prefix=("agy",), diagnostic_secret_values=("SECRET-CANARY",)
         )
         self.session = SimpleNamespace(
-            queue=asyncio.Queue(), layout=SimpleNamespace(binding_id="binding-1")
+            queue=asyncio.Queue(), layout=SimpleNamespace(binding_id="binding-1", background=None)
         )
 
     def test_stderr_lines_are_dropped_with_one_redacted_warning(self) -> None:

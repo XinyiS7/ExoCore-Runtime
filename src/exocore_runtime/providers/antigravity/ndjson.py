@@ -67,13 +67,13 @@ def _finite_duration(value: object) -> float | None:
 # tools, and the derived ``mcp_<server>_<tool>`` name for eager tools. Every
 # other provider tool name is already its own identity.
 _MCP_DISPATCH_TOOL_NAME = "call_mcp_tool"
-_MCP_EAGER_TOOL_PREFIX = f"mcp_{MCP_SERVER_NAME}_"
 
 
 def _project_display_tool_name(
     provider_tool_name: str,
     tool_info: object,
     active_mcp_tool_names: frozenset[str],
+    server_name: str = MCP_SERVER_NAME,
 ) -> str:
     """Project a bounded provider tool name for safe display.
 
@@ -83,9 +83,9 @@ def _project_display_tool_name(
 
     - lazy: ``call_mcp_tool`` with ``tool_info.parameters.{ServerName,ToolName}``
       resolves when ``tool_info`` is an object, ``parameters`` is an object,
-      ``ServerName`` is exactly ``MCP_SERVER_NAME``, and ``ToolName`` is an
+      ``ServerName`` is exactly ``server_name``, and ``ToolName`` is an
       enabled name;
-    - eager: ``mcp_<MCP_SERVER_NAME>_<tool>`` resolves when ``<tool>`` is an
+    - eager: ``mcp_<server_name>_<tool>`` resolves when ``<tool>`` is an
       enabled name.
 
     Anything else - missing or malformed ``tool_info``, another server, another
@@ -97,10 +97,11 @@ def _project_display_tool_name(
 
     if provider_tool_name == _MCP_DISPATCH_TOOL_NAME:
         return _project_lazy_mcp_tool_name(
-            provider_tool_name, tool_info, active_mcp_tool_names
+            provider_tool_name, tool_info, active_mcp_tool_names, server_name
         )
-    if provider_tool_name.startswith(_MCP_EAGER_TOOL_PREFIX):
-        tool_name = provider_tool_name[len(_MCP_EAGER_TOOL_PREFIX) :]
+    eager_prefix = f"mcp_{server_name}_"
+    if provider_tool_name.startswith(eager_prefix):
+        tool_name = provider_tool_name[len(eager_prefix) :]
         if tool_name in active_mcp_tool_names:
             return tool_name
     return provider_tool_name
@@ -110,6 +111,7 @@ def _project_lazy_mcp_tool_name(
     provider_tool_name: str,
     tool_info: object,
     active_mcp_tool_names: frozenset[str],
+    server_name: str,
 ) -> str:
     """Resolve the lazy dispatcher shape, or keep the dispatcher name when unsure."""
 
@@ -118,7 +120,7 @@ def _project_lazy_mcp_tool_name(
     parameters = tool_info.get("parameters")
     if not isinstance(parameters, dict):
         return provider_tool_name
-    if parameters.get("ServerName") != MCP_SERVER_NAME:
+    if parameters.get("ServerName") != server_name:
         return provider_tool_name
     tool_name = parameters.get("ToolName")
     if not isinstance(tool_name, str) or tool_name not in active_mcp_tool_names:
@@ -185,7 +187,9 @@ class AgyTurnNormalizer:
         self,
         conversation_id: str,
         active_mcp_tool_names: tuple[str, ...] = (),
+        mcp_server_name: str = MCP_SERVER_NAME,
     ) -> None:
+        self.mcp_server_name = mcp_server_name
         self.conversation_id = conversation_id
         self.active_mcp_tool_names = frozenset(active_mcp_tool_names)
         self.result_seen = False
@@ -302,6 +306,7 @@ class AgyTurnNormalizer:
                 raw_tool_name,
                 step.get("tool_info"),
                 self.active_mcp_tool_names,
+                self.mcp_server_name,
             )
             duration = _finite_duration(step.get("duration_seconds"))
             if duration is not None:

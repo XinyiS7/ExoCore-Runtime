@@ -33,6 +33,8 @@ class DeterministicFakeAdapter:
         self.cancel_calls: Counter[tuple[str, str]] = Counter()
         self.cancel_cancelled: set[tuple[str, str]] = set()
         self.cleanup_retired_calls: Counter[str] = Counter()
+        self.cleanup_background_calls: Counter[str] = Counter()
+        self._background_modes: dict[str, str] = {}
         self.reclaims: Counter[tuple[str, str]] = Counter()
         self.staged_attachments: dict[tuple[str, str, str], bytes] = {}
         self.attachment_discards: Counter[tuple[str, str]] = Counter()
@@ -126,6 +128,8 @@ class DeterministicFakeAdapter:
 
     def stage_generation(self, binding_id: str, spec: GenerationSpec) -> None:
         self.generation_stages[binding_id] += 1
+        if spec.background_execution is not None:
+            self._background_modes[binding_id] = spec.background_execution.tools_mode
 
     async def stage_attachment(
         self,
@@ -324,6 +328,15 @@ class DeterministicFakeAdapter:
         if binding_id in self._cleanup_retired_failures:
             raise ProviderAdapterError("agy_artifact_cleanup_failed")
         await self.retire(binding_id, "maintenance-cleanup")
+
+    def background_tools_mode(self, binding_id: str) -> str:
+        return self._background_modes[binding_id]
+
+    async def cleanup_background(self, binding_id: str) -> None:
+        self.cleanup_background_calls[binding_id] += 1
+        if binding_id in self._cleanup_retired_failures:
+            raise ProviderAdapterError("agy_artifact_cleanup_failed")
+        await self.retire(binding_id, "background-cleanup")
 
     def fail_cleanup_retired(self, binding_id: str) -> None:
         """Make the next and later maintenance cleanups of this binding fail."""

@@ -47,6 +47,12 @@ from exocore_runtime.contracts import (
 )
 from exocore_runtime.errors import ProviderAdapterError
 from exocore_runtime.providers.antigravity.diagnostics import FailureDiagnostics
+from exocore_runtime.providers.antigravity.mcp_policy import MCP_SERVER_NAME
+from exocore_runtime.providers.background import (
+    BACKGROUND_MCP_SERVER_NAME,
+    BackgroundPolicy,
+    redirect_temporary_files,
+)
 from exocore_runtime.providers.antigravity.ndjson import (
     AgyTurnNormalizer,
     parse_init,
@@ -239,6 +245,7 @@ class GenerationLayout:
     provider_session_id: str | None
     execution_options: ProcessExecutionOptions
     mcp_tool_names: tuple[str, ...] = ()
+    background: BackgroundPolicy | None = None
 
 
 @dataclass
@@ -342,9 +349,11 @@ class AgyProcessSupervisor:
         ) = None,
     ) -> AsyncIterator[ProviderEvent]:
         session, stdin = await self._begin_request(binding_id, request_id, stdin_line)
+        background = session.layout.background
         normalizer = AgyTurnNormalizer(
             session.provider_session_id,
             session.layout.mcp_tool_names,
+            BACKGROUND_MCP_SERVER_NAME if background is not None else MCP_SERVER_NAME,
         )
         diagnostics = FailureDiagnostics(
             session.layout, request_id,
@@ -354,6 +363,7 @@ class AgyProcessSupervisor:
                 *self.config.diagnostic_secret_values,
                 self.config.github_token or "",
             ),
+            body_free=background is not None,
         )
         pending_captures: dict[int, dict] = {}
         try:
@@ -869,6 +879,12 @@ class AgyProcessSupervisor:
         if layout.provider_session_id is not None:
             argv.extend(("--conversation", layout.provider_session_id))
         environment = self._isolated_environment(layout.profile)
+        if layout.background is not None:
+            # No shell means no use for the token; a message that starts with
+            # "/" is activity text, never a CLI command.
+            environment.pop("GH_TOKEN", None)
+            redirect_temporary_files(environment, layout.root)
+            argv.append("--disable-slash-commands")
         creationflags = 0
         start_new_session = False
         if os.name == "nt":
@@ -983,7 +999,9 @@ class AgyProcessSupervisor:
                 _LOGGER.warning(
                     "[agy-stderr] between turns binding_id=%s: %s (+%d more)",
                     session.layout.binding_id,
-                    _stderr_excerpt(first_stderr, self._stderr_secrets()),
+                    "<withheld>"
+                    if session.layout.background is not None
+                    else _stderr_excerpt(first_stderr, self._stderr_secrets()),
                     stderr_count - 1,
                 )
 

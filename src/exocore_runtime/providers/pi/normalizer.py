@@ -10,9 +10,6 @@ from exocore_runtime.errors import ProviderAdapterError
 from exocore_runtime.providers.mcp_policy import MCP_SERVER_NAME
 
 
-# Pi registers MCP tools as ``mcp__<server_with_underscores>__<tool>``.
-_PI_MCP_TOOL_PREFIX = f"mcp__{MCP_SERVER_NAME.replace('-', '_')}__"
-
 
 def parse_rpc_line(line: bytes) -> dict[str, Any]:
     """Decode one strict UTF-8 JSON object frame from Pi RPC stdout."""
@@ -35,11 +32,14 @@ def parse_rpc_line(line: bytes) -> dict[str, Any]:
 def project_pi_tool_name(
     raw_tool_name: str,
     active_mcp_tool_names: frozenset[str],
+    server_name: str = MCP_SERVER_NAME,
 ) -> str:
-    """Restore ExoCore Memory MCP short name when present in the active manifest."""
+    """Restore an ExoCore MCP short name when present in the active manifest."""
 
-    if raw_tool_name.startswith(_PI_MCP_TOOL_PREFIX):
-        short_name = raw_tool_name[len(_PI_MCP_TOOL_PREFIX) :]
+    # Pi registers MCP tools as ``mcp__<server_with_underscores>__<tool>``.
+    prefix = f"mcp__{server_name.replace('-', '_')}__"
+    if raw_tool_name.startswith(prefix):
+        short_name = raw_tool_name[len(prefix) :]
         if short_name in active_mcp_tool_names:
             return short_name
     return raw_tool_name
@@ -54,7 +54,12 @@ def _non_negative_int(value: object) -> int | None:
 class PiTurnNormalizer:
     """Consumes Pi RPC events for one active turn until ``agent_settled``."""
 
-    def __init__(self, active_mcp_tool_names: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        active_mcp_tool_names: tuple[str, ...] = (),
+        mcp_server_name: str = MCP_SERVER_NAME,
+    ) -> None:
+        self.mcp_server_name = mcp_server_name
         self.active_mcp_tool_names = frozenset(active_mcp_tool_names)
         self.settled = False
         self.aborted = False
@@ -112,7 +117,9 @@ class PiTurnNormalizer:
                     "step_type": "tool",
                     "state": "ACTIVE",
                     "category": "provider_tool",
-                    "tool_name": project_pi_tool_name(raw_name, self.active_mcp_tool_names),
+                    "tool_name": project_pi_tool_name(
+                        raw_name, self.active_mcp_tool_names, self.mcp_server_name
+                    ),
                 },
             )
         ]
@@ -132,7 +139,9 @@ class PiTurnNormalizer:
                     "step_type": "tool",
                     "state": "ERROR" if is_error else "DONE",
                     "category": "provider_tool",
-                    "tool_name": project_pi_tool_name(raw_name, self.active_mcp_tool_names),
+                    "tool_name": project_pi_tool_name(
+                        raw_name, self.active_mcp_tool_names, self.mcp_server_name
+                    ),
                     "outcome": "tool_error" if is_error else "tool_completed",
                 },
             )

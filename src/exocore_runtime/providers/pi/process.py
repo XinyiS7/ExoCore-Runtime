@@ -24,6 +24,12 @@ from exocore_runtime.contracts import (
     RuntimeToolPolicy,
 )
 from exocore_runtime.errors import ProviderAdapterError
+from exocore_runtime.providers.background import (
+    BACKGROUND_MCP_SERVER_NAME,
+    BackgroundPolicy,
+    pi_tool_name,
+    redirect_temporary_files,
+)
 from exocore_runtime.providers.mcp_policy import MCP_SERVER_NAME
 from exocore_runtime.providers.pi.capabilities import parse_pi_model_slug
 from exocore_runtime.providers.pi.normalizer import PiTurnNormalizer, parse_rpc_line
@@ -230,12 +236,14 @@ class PiGenerationLayout:
     mcp_config_path: Path
     mcp_log_path: Path
     mcp_config_sha256: str
-    tool_policy: RuntimeToolPolicy
+    # Exactly one of ``tool_policy`` (foreground) and ``background`` is set.
+    tool_policy: RuntimeToolPolicy | None
     tool_policy_sha256: str
     provider_session_id: str | None
     session_file: Path | None
     execution_options: ProcessExecutionOptions
     mcp_tool_names: tuple[str, ...] = ()
+    background: BackgroundPolicy | None = None
 
 
 @dataclass
@@ -346,7 +354,11 @@ class PiProcessSupervisor:
                 )
             session.active_request_id = request_id
 
-        normalizer = PiTurnNormalizer(session.layout.mcp_tool_names)
+        background = session.layout.background
+        normalizer = PiTurnNormalizer(
+            session.layout.mcp_tool_names,
+            BACKGROUND_MCP_SERVER_NAME if background is not None else MCP_SERVER_NAME,
+        )
         cmd_id = f"prompt-{uuid4().hex[:12]}"
         payload: dict[str, object] = {
             "id": cmd_id,
@@ -385,7 +397,11 @@ class PiProcessSupervisor:
                         _LOGGER.debug(
                             "[pi-stderr] binding=%s %s",
                             binding_id,
-                            _stderr_excerpt(raw, self.config.diagnostic_secret_values),
+                            "<withheld>"
+                            if background is not None
+                            else _stderr_excerpt(
+                                raw, self.config.diagnostic_secret_values
+                            ),
                         )
                     continue
 
@@ -513,10 +529,7 @@ class PiProcessSupervisor:
 
     def _build_command(self, layout: PiGenerationLayout) -> list[str]:
         provider, model_id = parse_pi_model_slug(layout.execution_options.provider_model_slug)
-        tools = pi_tools_for_policy(
-            layout.tool_policy,
-            enable_web_search=self.config.web_search_enabled,
-        )
+        tool_arguments, extensions = self._tool_surface(layout)
         cmd = [
             *self.config.command_prefix,
             "--mode",
@@ -537,17 +550,12 @@ class PiProcessSupervisor:
             layout.execution_options.effort,
             "--models",
             layout.execution_options.provider_model_slug,
-            "--tools",
-            ",".join(tools),
+            *tool_arguments,
             "--system-prompt",
             str(layout.system_prompt_path),
-            "-e",
-            "builtin:tool-search",
-            "-e",
-            str(EXOCORE_PI_EXTENSION_PATH),
         ]
-        for extra_ext in self.config.extra_extensions:
-            cmd.extend(["-e", extra_ext])
+        for extension in extensions:
+            cmd.extend(["-e", extension])
         if layout.session_file is not None:
             cmd.extend(["--session", str(layout.session_file)])
         else:
@@ -561,6 +569,38 @@ class PiProcessSupervisor:
             )
         return cmd
 
+    def _tool_surface(
+        self, layout: PiGenerationLayout
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Tool arguments and extensions; every mode states its surface explicitly."""
+
+        runtime_extension = str(EXOCORE_PI_EXTENSION_PATH)
+        if layout.background is None:
+            if layout.tool_policy is None:
+                raise ProviderAdapterError("pi_tool_policy_required", fatal_generation=True)
+            tools = pi_tools_for_policy(
+                layout.tool_policy,
+                enable_web_search=self.config.web_search_enabled,
+            )
+            return ("--tools", ",".join(tools)), (
+                "builtin:tool-search",
+                runtime_extension,
+                *self.config.extra_extensions,
+            )
+        # Model providers arrive as extensions too; only the search tool is left out.
+        extensions = (
+            runtime_extension,
+            *(
+                extension
+                for extension in self.config.extra_extensions
+                if "gemini-search" not in Path(extension).name.lower()
+            ),
+        )
+        if not layout.background.has_tools:
+            return ("--no-tools",), extensions
+        names = ",".join(pi_tool_name(name) for name in layout.mcp_tool_names)
+        return ("--no-builtin-tools", "--tools", names), extensions
+
     def _build_environment(self, layout: PiGenerationLayout) -> dict[str, str]:
         env = dict(os.environ)
         env.update(self.config.environment_overrides)
@@ -570,6 +610,11 @@ class PiProcessSupervisor:
         env["EXOCORE_PI_MCP_LOG_PATH"] = str(layout.mcp_log_path)
         env["EXOCORE_PI_MCP_STARTUP_WAIT_MS"] = str(self.config.mcp_startup_wait_ms)
         env["EXOCORE_PI_MAILBOX_ROOT"] = str(layout.mailbox_root)
+        if layout.background is not None:
+            env.pop("EXOCORE_PI_ACTIVE_TURN_ROOTS_PATH")
+            if not layout.background.has_tools:
+                env.pop("EXOCORE_PI_MCP_CONFIG_PATH")
+            redirect_temporary_files(env, layout.root)
         return env
 
     async def _spawn_and_handshake(self, layout: PiGenerationLayout) -> _PiSession:

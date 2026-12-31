@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 import hmac
 import re
@@ -24,6 +24,7 @@ from exocore_runtime.contracts import (
     GenerationSpec,
     JournalReplayHeader,
     RetireRequest,
+    RuntimeEvent,
     TurnRequest,
 )
 from exocore_runtime.errors import (
@@ -43,6 +44,21 @@ from exocore_runtime.providers.pi.adapter import PiAdapter
 from exocore_runtime.providers.pi.process import PiProcessConfig, PiProcessSupervisor
 from exocore_runtime.service import RuntimeService
 from exocore_runtime.state_store import RuntimeStateStore
+
+
+async def number_live_events(
+    events: AsyncIterator[RuntimeEvent],
+) -> AsyncIterator[RuntimeEvent]:
+    """Number exactly what one background stream emits, from 1.
+
+    Background text is absent from the journal, so journal sequences do not
+    describe this stream; a cancel arbiter's terminal is numbered here as well.
+    """
+
+    sequence = 0
+    async for event in events:
+        sequence += 1
+        yield event.model_copy(update={"sequence": sequence})
 
 
 def create_app(
@@ -174,9 +190,11 @@ def create_app(
     async def stream_turn(binding_id: UUID, turn: TurnRequest) -> StreamingResponse:
         reject_secret_echo(turn)
         service.preflight_turn(binding_id, turn)
+        background = service.store.get_generation(str(binding_id)).is_background
 
         async def lines():
-            async for event in service.stream_turn(binding_id, turn):
+            events = service.stream_turn(binding_id, turn)
+            async for event in number_live_events(events) if background else events:
                 yield event.model_dump_json() + "\n"
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")

@@ -41,7 +41,11 @@ class FailureDiagnostics:
     def __init__(
         self, layout, request_id: str, environment: dict[str, str], *,
         provider_session_id: str, secret_values: tuple[str, ...] = (),
+        body_free: bool = False,
     ) -> None:
+        # Background runs persist codes, sizes and identity only: these files
+        # outlive the generation root that cleanup deletes.
+        self.body_free = body_free
         self.path = (
             layout.root.parent.parent / "diagnostics" / "antigravity"
             / layout.binding_id / f"{request_id}.json"
@@ -70,6 +74,9 @@ class FailureDiagnostics:
     def record_stderr(self, line: bytes) -> str:
         """Keep one turn stderr line within the bound; return its redacted text."""
 
+        if self.body_free:
+            self.stderr_dropped += 1
+            return f"<{len(line)} bytes withheld>"
         text = self._redact(line.decode("utf-8", errors="replace")).rstrip()
         if len(self.stderr_lines) < _STDERR_LINE_LIMIT:
             self.stderr_lines.append(text[:_STDERR_TEXT_LIMIT])
@@ -85,6 +92,9 @@ class FailureDiagnostics:
     def observe(self, channel: str, line: bytes | None) -> None:
         if line is None:
             self.last_record = {"channel": channel, "eof": True}
+            return
+        if self.body_free:
+            self.last_record = {"channel": channel, "original_bytes": len(line)}
             return
         text = self._redact(line.decode("utf-8", errors="replace"))
         encoded = text.encode("utf-8")
@@ -148,7 +158,9 @@ class FailureDiagnostics:
         self.result_record = self.last_record
 
     def persist(self, error_code: str, notes: list[dict] | None = None) -> None:
-        if self.provider_error is None:
+        if self.body_free:
+            notes = [{**note, "error": None} for note in notes or []]
+        elif self.provider_error is None:
             self.read_provider_error()
         payload = {
             **self.identity,

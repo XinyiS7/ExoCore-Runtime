@@ -157,4 +157,16 @@ class RuntimeProviderAdapter(Protocol):
         """
         ...
 
+    def background_tools_mode(self, binding_id: str) -> str:
+        """Return the staged ``tools_mode`` of one background generation."""
+        ...
+
+    async def cleanup_background(self, binding_id: str) -> None:
+        """Idempotently kill and delete one background generation's residue.
+
+        Must work from ``binding_id`` alone: staging may have failed before any
+        metadata reached the disk.
+        """
+        ...
+
     async def shutdown(self) -> None: ...

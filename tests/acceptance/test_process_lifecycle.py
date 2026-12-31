@@ -66,6 +66,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                             "turn_attachments",
                             "runtime_mcp_tool_manifest",
                             "generated_artifacts",
+                            "background_execution_v1",
                         ],
                     },
                 )
