@@ -78,18 +78,46 @@ class BackgroundContractTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 BackgroundExecutionSpec(**bad)
 
-    def test_background_excludes_a_foreground_tool_policy(self) -> None:
-        policy = RuntimeToolPolicy(
-            agent_type="g045",
-            read_roots=(),
-            write_roots=(),
-            allow_bash=True,
-            allow_edit=True,
-            allow_write_overwrite=True,
-            allow_append=False,
+    def test_only_native_pi_carries_the_g045_policy(self) -> None:
+        def policy(tier: str) -> RuntimeToolPolicy:
+            wide = tier == "g045"
+            return RuntimeToolPolicy(
+                agent_type=tier,
+                read_roots=() if wide else ({"alias": "personal", "root": "C:/p"},),
+                write_roots=(),
+                allow_bash=wide,
+                allow_edit=wide,
+                allow_write_overwrite=wide,
+                allow_append=not wide,
+            )
+
+        def build(kind, background, tool_policy=None):
+            return GenerationSpec(
+                runtime_kind=kind,
+                bootstrap_fingerprint="b",
+                system_instructions="s",
+                background_execution=background,
+                tool_policy=tool_policy,
+            )
+
+        native = {**RELAY, "tools_mode": "native_and_relay"}
+        build("antigravity", native)
+        with_policy = build("pi", native, policy("g045"))
+        self.assertNotEqual(
+            generation_identity(with_policy),
+            generation_identity(build("pi", None, policy("g045"))),
         )
+        for bad in (
+            ("antigravity", native, policy("g045")),
+            ("pi", native, None),
+            ("pi", native, policy("standard")),
+            ("pi", RELAY, policy("g045")),
+            ("pi", {"tools_mode": "none"}, policy("g045")),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                build(*bad)
         with self.assertRaises(ValidationError):
-            spec({"tools_mode": "none"}, tool_policy=policy)
+            build("antigravity", {"tools_mode": "native_and_relay"})
 
     def test_identity_covers_the_mode_but_not_the_relay_transport(self) -> None:
         relay = generation_identity(spec(RELAY))

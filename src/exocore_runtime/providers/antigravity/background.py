@@ -1,6 +1,7 @@
 """AGY launch artifacts of background generations (XinyiS7/ExoCore#191).
 
-A background agent has no native tool at all. ``tools: []`` together with
+``native_and_relay`` takes the foreground g045 declaration and deny list as is.
+The other modes have no native tool at all: ``tools: []`` together with
 ``excludeDefaultComponents`` is the documented way to opt out of the CLI's
 built-in surface, and the deny list closes every permission namespace behind it.
 Verified on a real AGY 1.6.7 turn: the PreInvocation mailbox hook still runs and
@@ -15,7 +16,9 @@ from pathlib import Path
 from exocore_runtime.contracts import RuntimeMcpTool
 from exocore_runtime.providers.antigravity.renderer import (
     CHROME_DEVTOOLS_MCP_DENIES,
+    DENY_POLICY,
     PROJECT_RULES_HEADING,
+    render_agent_markdown,
 )
 from exocore_runtime.providers.background import (
     BACKGROUND_MCP_SERVER_NAME,
@@ -37,8 +40,14 @@ BACKGROUND_NATIVE_DENIES = (
 
 
 def render_background_agent_markdown(
-    agent_name: str, system_instructions: str, project_rules: str | None
+    agent_name: str,
+    system_instructions: str,
+    project_rules: str | None,
+    *,
+    native: bool,
 ) -> str:
+    if native:
+        return render_agent_markdown(agent_name, system_instructions, project_rules)
     body = system_instructions.strip()
     if project_rules is not None:
         body += f"\n\n{PROJECT_RULES_HEADING}\n\n{project_rules}"
@@ -55,7 +64,7 @@ def render_background_agent_markdown(
 
 def background_settings(policy: BackgroundPolicy) -> dict[str, object]:
     allow = [f"mcp({BACKGROUND_MCP_SERVER_NAME}/*)"] if policy.has_tools else []
-    deny = list(BACKGROUND_NATIVE_DENIES)
+    deny = list(DENY_POLICY if policy.native else BACKGROUND_NATIVE_DENIES)
     if not policy.has_tools:
         deny.append("mcp(*)")
     return {

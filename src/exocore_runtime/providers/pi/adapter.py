@@ -67,6 +67,7 @@ from exocore_runtime.providers.attachments import AttachmentStore
 from exocore_runtime.providers.background import (
     BACKGROUND_MCP_SERVER_NAME,
     BackgroundPolicy,
+    background_work_dir,
     load_background_policy,
     pi_tool_name,
     relay_server_launch,
@@ -389,7 +390,7 @@ class PiAdapter:
                 # Always replace the per-turn roots snapshot from an empty base so
                 # stale aliases (e.g. a previous turn's turn_inspections) can never
                 # leak across turns even if a prior unlink failed.
-                if layout.background is None:
+                if layout.tool_policy is not None:
                     self._replace_active_turn_ro_roots(
                         root,
                         request_id=request_id,
@@ -840,10 +841,13 @@ class PiAdapter:
     def _stage_background(self, binding_id: str, spec: GenerationSpec) -> None:
         assert spec.background_execution is not None
         root = self._generation_root(binding_id)
+        # Refuse before the relay token or any other file is written.
+        background_work_dir(spec.background_execution, root, self.work_dir)
         metadata_path = root / "generation.json"
         prompt = _render_pi_system_prompt(spec.system_instructions, spec.project_rules)
         identity_hash = generation_identity(spec)
         expected: dict[str, object] = {
+            "tool_policy_present": spec.tool_policy is not None,
             "schema_version": "v2",
             "binding_id": binding_id,
             "runtime_kind": "pi",
@@ -867,6 +871,10 @@ class PiAdapter:
             metadata = {**expected, "provider_session_id": None, "session_file": None}
         self._ensure_directories(root)
         write_background_policy(root, spec.background_execution)
+        if spec.tool_policy is not None:
+            CanonicalControlStore(root).write_canonical(
+                TOOL_POLICY_CANONICAL_NAME, tool_policy_canonical_json(spec.tool_policy)
+            )
         self._atomic_write_text(root / "system_prompt.md", prompt)
         EphemeralMailbox(
             root / "mailbox",
@@ -889,7 +897,10 @@ class PiAdapter:
         metadata = self._read_json(root / "generation.json")
         self._require_matching_identity_fields(generation, metadata)
         policy = load_background_policy(root)
-        require_background_identity(generation, metadata, policy)
+        tool_policy, policy_json = (
+            self._canonical_tool_policy(root, metadata) if policy.native else (None, "")
+        )
+        require_background_identity(generation, metadata, policy, tool_policy)
         system_prompt_path = root / "system_prompt.md"
         try:
             prompt_digest = hashlib.sha256(system_prompt_path.read_bytes()).hexdigest()
@@ -899,13 +910,16 @@ class PiAdapter:
             raise ProviderAdapterError("pi_system_prompt_invalid", fatal_generation=True)
         self._ensure_directories(root)
         permissions_path = root / "permissions.json"
-        self._atomic_write_json(
-            permissions_path,
-            {
-                "mode": "background",
-                "allowed_tools": [pi_tool_name(tool) for tool in mcp_manifest],
-            },
-        )
+        if tool_policy is not None:
+            self._heal_permissions_file(permissions_path, policy_json)
+        else:
+            self._atomic_write_json(
+                permissions_path,
+                {
+                    "mode": "background",
+                    "allowed_tools": [pi_tool_name(tool) for tool in mcp_manifest],
+                },
+            )
         mcp_config_path = root / "mcp_config.json"
         self._atomic_write_json(
             mcp_config_path, self._background_mcp_config(root, policy, mcp_manifest)
@@ -914,7 +928,7 @@ class PiAdapter:
             binding_id=generation.binding_id,
             generation_id=str(metadata["generation_id"]),
             root=root,
-            work_dir=root / "workspace",
+            work_dir=background_work_dir(policy, root, self.work_dir),
             sessions_dir=root / "sessions",
             mailbox_root=root / "mailbox",
             system_prompt_path=system_prompt_path,
@@ -924,7 +938,7 @@ class PiAdapter:
             mcp_config_path=mcp_config_path,
             mcp_log_path=root / "mcp.log",
             mcp_config_sha256=hashlib.sha256(mcp_config_path.read_bytes()).hexdigest(),
-            tool_policy=None,
+            tool_policy=tool_policy,
             tool_policy_sha256=str(metadata["background_execution_sha256"]),
             provider_session_id=metadata.get("provider_session_id"),
             session_file=self._resolve_session_file(root, metadata, generation),

@@ -138,6 +138,7 @@ def pi_tools_for_policy(
     tool_policy: RuntimeToolPolicy,
     *,
     enable_web_search: bool = False,
+    mcp_tools: tuple[str, ...] = (_PI_MCP_TOOL_GLOB,),
 ) -> tuple[str, ...]:
     """Compute exact Pi ``--tools`` list for one generation's tier policy."""
 
@@ -148,8 +149,7 @@ def pi_tools_for_policy(
         tools.append("tool_search")
         if enable_web_search:
             tools.append("web_search")
-        tools.append(_PI_MCP_TOOL_GLOB)
-        return tuple(tools)
+        return (*tools, *mcp_tools)
     # g045 keeps full native authority without narrowing.
     tools = ["read", "edit", "write", "bash", "grep", "find", "ls"]
     if tool_policy.allow_append:
@@ -157,8 +157,7 @@ def pi_tools_for_policy(
     tools.append("tool_search")
     if enable_web_search:
         tools.append("web_search")
-    tools.append(_PI_MCP_TOOL_GLOB)
-    return tuple(tools)
+    return (*tools, *mcp_tools)
 
 
 def _default_extra_extensions() -> tuple[str, ...]:
@@ -236,7 +235,8 @@ class PiGenerationLayout:
     mcp_config_path: Path
     mcp_log_path: Path
     mcp_config_sha256: str
-    # Exactly one of ``tool_policy`` (foreground) and ``background`` is set.
+    # Foreground sets ``tool_policy``, background sets ``background``; only a
+    # ``native_and_relay`` background carries both.
     tool_policy: RuntimeToolPolicy | None
     tool_policy_sha256: str
     provider_session_id: str | None
@@ -575,12 +575,18 @@ class PiProcessSupervisor:
         """Tool arguments and extensions; every mode states its surface explicitly."""
 
         runtime_extension = str(EXOCORE_PI_EXTENSION_PATH)
-        if layout.background is None:
+        if layout.background is None or layout.background.native:
             if layout.tool_policy is None:
                 raise ProviderAdapterError("pi_tool_policy_required", fatal_generation=True)
+            mcp_tools = (
+                {"mcp_tools": tuple(pi_tool_name(name) for name in layout.mcp_tool_names)}
+                if layout.background is not None
+                else {}
+            )
             tools = pi_tools_for_policy(
                 layout.tool_policy,
                 enable_web_search=self.config.web_search_enabled,
+                **mcp_tools,
             )
             return ("--tools", ",".join(tools)), (
                 "builtin:tool-search",
@@ -611,7 +617,8 @@ class PiProcessSupervisor:
         env["EXOCORE_PI_MCP_STARTUP_WAIT_MS"] = str(self.config.mcp_startup_wait_ms)
         env["EXOCORE_PI_MAILBOX_ROOT"] = str(layout.mailbox_root)
         if layout.background is not None:
-            env.pop("EXOCORE_PI_ACTIVE_TURN_ROOTS_PATH")
+            if not layout.background.native:
+                env.pop("EXOCORE_PI_ACTIVE_TURN_ROOTS_PATH")
             if not layout.background.has_tools:
                 env.pop("EXOCORE_PI_MCP_CONFIG_PATH")
             redirect_temporary_files(env, layout.root)

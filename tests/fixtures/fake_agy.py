@@ -281,6 +281,8 @@ def main():
         cwd=os.getcwd(),
         home=os.environ.get("HOME"),
         userprofile=os.environ.get("USERPROFILE"),
+        has_gh_token=bool(os.environ.get("GH_TOKEN")),
+        temp=os.environ.get("TEMP"),
         forbidden_env_present=forbidden_env_present,
         sensitive_env_present=sorted(
             name

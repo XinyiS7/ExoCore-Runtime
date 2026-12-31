@@ -880,10 +880,11 @@ class AgyProcessSupervisor:
             argv.extend(("--conversation", layout.provider_session_id))
         environment = self._isolated_environment(layout.profile)
         if layout.background is not None:
+            redirect_temporary_files(environment, layout.root)
+        if layout.background is not None and not layout.background.native:
             # No shell means no use for the token; a message that starts with
             # "/" is activity text, never a CLI command.
             environment.pop("GH_TOKEN", None)
-            redirect_temporary_files(environment, layout.root)
             argv.append("--disable-slash-commands")
         creationflags = 0
         start_new_session = False

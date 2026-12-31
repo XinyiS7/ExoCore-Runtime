@@ -137,11 +137,12 @@ class BackgroundExecutionSpec(StrictContract):
     """One-shot background activity mode (XinyiS7/ExoCore#191).
 
     ``none`` exposes no tool at all; ``relay_only`` exposes exactly the turn
-    manifest through ExoCore's loopback relay. The relay address and token are
-    per-run transport secrets and never enter the generation identity.
+    manifest through ExoCore's loopback relay; ``native_and_relay`` adds that
+    relay to the provider's foreground g045 tools. The relay address and token
+    are per-run transport secrets and never enter the generation identity.
     """
 
-    tools_mode: Literal["none", "relay_only"]
+    tools_mode: Literal["none", "relay_only", "native_and_relay"]
     relay_url: str | None = Field(default=None, max_length=128)
     relay_token: str | None = Field(
         default=None, min_length=16, max_length=256, repr=False
@@ -154,7 +155,7 @@ class BackgroundExecutionSpec(StrictContract):
                 raise ValueError("tool-free background execution cannot carry a relay")
             return self
         if self.relay_url is None or self.relay_token is None:
-            raise ValueError("relay_only background execution requires a relay")
+            raise ValueError("background execution with tools requires a relay")
         match = re.fullmatch(RELAY_URL_PATTERN, self.relay_url)
         low, high = RELAY_PORT_RANGE
         if match is None or not low <= int(match.group(1)) <= high:
@@ -193,8 +194,15 @@ class GenerationSpec(StrictContract):
     def validate_system_instructions(self) -> "GenerationSpec":
         if not self.system_instructions.strip():
             raise ValueError("system instructions cannot be blank")
-        if self.background_execution is not None and self.tool_policy is not None:
-            raise ValueError("background execution cannot carry a foreground tool policy")
+        if self.background_execution is not None:
+            # Pi states its foreground g045 surface as a policy; AGY's is ``None``.
+            needs_policy = (
+                self.background_execution.tools_mode == "native_and_relay"
+                and self.runtime_kind == "pi"
+            )
+            tier = self.tool_policy.agent_type if self.tool_policy is not None else None
+            if tier != ("g045" if needs_policy else None):
+                raise ValueError("tool policy does not match the background tools mode")
         return self
 
 

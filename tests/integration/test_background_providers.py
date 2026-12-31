@@ -41,7 +41,18 @@ RELAY = {
     "relay_url": "http://127.0.0.1:50123",
     "relay_token": TOKEN,
 }
+NATIVE = {**RELAY, "tools_mode": "native_and_relay"}
 NONE = {"tools_mode": "none"}
+PNG = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"original"
+G045_POLICY = {
+    "agent_type": "g045",
+    "read_roots": (),
+    "write_roots": (),
+    "allow_bash": True,
+    "allow_edit": True,
+    "allow_write_overwrite": True,
+    "allow_append": False,
+}
 TOOLS = tuple(
     {"name": name, "eager": False, "max_call_seconds": None}
     for name in ("memory_search", "use_collection_item")
@@ -68,7 +79,7 @@ class _ProviderCase(unittest.IsolatedAsyncioTestCase):
         await self.service.shutdown()
         self.temp.cleanup()
 
-    async def ensure(self, background) -> object:
+    async def ensure(self, background, tool_policy=None) -> object:
         binding = uuid4()
         await self.service.ensure_generation(
             binding,
@@ -77,6 +88,7 @@ class _ProviderCase(unittest.IsolatedAsyncioTestCase):
                 bootstrap_fingerprint="bootstrap-bg",
                 system_instructions="BACKGROUND-SYSTEM",
                 background_execution=background,
+                tool_policy=tool_policy,
             ),
         )
         return binding
@@ -113,6 +125,22 @@ class _ProviderCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(TOKEN, self.evidence.read_text(encoding="utf-8"))
         self.assertNotIn(TOKEN.encode(), self.store.path.read_bytes())
 
+    async def assert_native_needs_a_work_dir(self, tool_policy=None) -> None:
+        self.adapter.work_dir = None
+        with self.assertRaises(ProviderAdapterError) as caught:
+            await self.ensure(NATIVE, tool_policy)
+        self.assertEqual(caught.exception.code, "background_work_dir_unconfigured")
+        self.assertEqual(list(self.root.rglob("relay_auth.json")), [])
+
+    async def assert_stages_an_original(self, binding, root: Path) -> None:
+        """A background generation accepts a mid-turn original, inside its own root."""
+
+        path = await self.adapter.stage_inspection(
+            str(binding), str(uuid4()), "item-7", "image/png", PNG, guard=lambda: None
+        )
+        self.assertTrue(path.resolve().is_relative_to(root.resolve()))
+        self.assertEqual(path.read_bytes(), PNG)
+
     async def assert_collected(self, binding, root: Path) -> None:
         # No generation.json: cleanup must work from the SQLite row alone.
         (root / "generation.json").unlink()
@@ -134,6 +162,7 @@ class AgyBackgroundTests(_ProviderCase):
             close_timeout_seconds=0.5,
             result_settle_seconds=0.05,
             require_official_executable=False,
+            github_token="gh-token-canary",
             environment_overrides={
                 "FAKE_AGY_SCENARIO": scenario,
                 "FAKE_AGY_EVIDENCE": str(self.evidence),
@@ -166,6 +195,7 @@ class AgyBackgroundTests(_ProviderCase):
         self.assertEqual(len(spawns), 1, "both turns must share one process and session")
         self.assertEqual(Path(spawns[0]["cwd"]).resolve(), (root / "workspace").resolve())
         self.assertIn("--disable-slash-commands", spawns[0]["argv"])
+        self.assertFalse(spawns[0]["has_gh_token"])
         self.assertTrue((root / "tmp").is_dir())
 
         agent = root.joinpath(
@@ -185,6 +215,52 @@ class AgyBackgroundTests(_ProviderCase):
         )
         self.assert_token_only_in_auth_file(root)
         await self.assert_collected(binding, root)
+
+    def agent_tools(self, binding, root: Path) -> str:
+        agent = root.joinpath(
+            "profile", ".gemini", "config", "agents", generation_agent_name(str(binding)), "agent.md"
+        ).read_text("utf-8")
+        return agent.split("tools:")[1].split("---")[0]
+
+    async def test_native_launch_is_the_foreground_g045_surface_plus_the_relay(self) -> None:
+        foreground = await self.ensure(None)
+        binding = await self.ensure(NATIVE)
+        for first in (True, False):
+            events = await self.run_turn(binding, TOOLS, first=first)
+            self.assertEqual(events[-1].event_type, "done")
+        root = self.generation_root(binding)
+
+        spawns = [record for record in self.records() if record["kind"] == "spawn"]
+        self.assertEqual(len(spawns), 1, "both turns must share one process and session")
+        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), self.external.resolve())
+        self.assertTrue(spawns[0]["has_gh_token"])
+        self.assertEqual(Path(spawns[0]["temp"]).resolve(), (root / "tmp").resolve())
+        self.assertNotIn("--disable-slash-commands", spawns[0]["argv"])
+
+        foreground_root = self.generation_root(foreground)
+        self.assertIn("run_command", self.agent_tools(binding, root))
+        self.assertEqual(
+            self.agent_tools(binding, root), self.agent_tools(foreground, foreground_root)
+        )
+        settings = ("antigravity-cli", "settings.json")
+        permissions = self.private_json(root, *settings)["permissions"]
+        self.assertEqual(permissions["allow"], ["mcp(exocore-background/*)"])
+        self.assertEqual(
+            permissions["deny"],
+            self.private_json(foreground_root, *settings)["permissions"]["deny"],
+        )
+        servers = self.private_json(root, "config", "mcp_config.json")["mcpServers"]
+        self.assertEqual(list(servers), [BACKGROUND_MCP_SERVER_NAME])
+
+        await self.assert_stages_an_original(binding, root)
+        self.assert_token_only_in_auth_file(root)
+        product = self.external / "written-by-the-wakeup.md"
+        product.write_text("kept", encoding="utf-8")
+        await self.assert_collected(binding, root)
+        self.assertEqual(product.read_text("utf-8"), "kept")
+
+    async def test_native_without_a_work_dir_is_refused(self) -> None:
+        await self.assert_native_needs_a_work_dir()
 
     async def test_tool_free_launch_has_no_mcp_server(self) -> None:
         binding = await self.ensure(NONE)
@@ -298,6 +374,66 @@ class PiBackgroundTests(_ProviderCase):
         self.assertEqual(set(server["config"]["toolExposure"].values()), {"direct"})
         self.assert_token_only_in_auth_file(root)
         await self.assert_collected(binding, root)
+
+    async def test_native_launch_is_the_foreground_g045_surface_plus_the_relay(self) -> None:
+        foreground = await self.ensure(None, G045_POLICY)
+        self.assertEqual((await self.run_turn(foreground, TOOLS))[-1].event_type, "done")
+        binding = await self.ensure(NATIVE, G045_POLICY)
+        for first in (True, False):
+            events = await self.run_turn(binding, TOOLS, first=first)
+            self.assertEqual(events[-1].event_type, "done")
+        root = self.generation_root(binding)
+
+        front, *spawns = [record for record in self.records() if "argv" in record]
+        self.assertEqual(len(spawns), 1, "both turns must share one process and session")
+        self.assertEqual(Path(spawns[0]["cwd"]).resolve(), self.external.resolve())
+        self.assertEqual(self.extensions(spawns[0]["argv"]), self.extensions(front["argv"]))
+        self.assertNotIn("--no-builtin-tools", spawns[0]["argv"])
+
+        def tools(record) -> list[str]:
+            return record["argv"][record["argv"].index("--tools") + 1].split(",")
+
+        native = [name for name in tools(front) if not name.startswith("mcp__")]
+        self.assertIn("bash", native)
+        self.assertIn("web_search", native)
+        self.assertEqual(
+            tools(spawns[0]),
+            [
+                *native,
+                "mcp__exocore_background__memory_search",
+                "mcp__exocore_background__use_collection_item",
+            ],
+        )
+        self.assertEqual(
+            json.loads(Path(spawns[0]["permissions_path"]).read_text("utf-8")),
+            json.loads(Path(front["permissions_path"]).read_text("utf-8")),
+        )
+        self.assertEqual(
+            Path(spawns[0]["active_turn_roots_path"]), root / "active_turn_ro_roots.json"
+        )
+        await self.assert_stages_an_original(binding, root)
+        self.assert_token_only_in_auth_file(root)
+        product = self.external / "written-by-the-wakeup.md"
+        product.write_text("kept", encoding="utf-8")
+        await self.assert_collected(binding, root)
+        self.assertEqual(product.read_text("utf-8"), "kept")
+
+    async def test_native_without_a_work_dir_is_refused(self) -> None:
+        await self.assert_native_needs_a_work_dir(G045_POLICY)
+
+    async def test_a_changed_native_policy_on_disk_is_refused(self) -> None:
+        binding = await self.ensure(NATIVE, G045_POLICY)
+        path = self.generation_root(binding) / "control" / "tool_policy.json"
+        policy = json.loads(path.read_text("utf-8"))
+        path.write_text(
+            json.dumps(
+                {**policy, "allow_append": True},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        events = await self.run_turn(binding, TOOLS)
+        self.assertEqual(events[-1].payload["code"], "background_identity_mismatch")
 
     async def test_tool_free_launch_disables_every_tool(self) -> None:
         binding = await self.ensure(NONE)

@@ -7,6 +7,8 @@
   不得进入 identity、argv、日志或 SQLite。
 - 一次性：后台 generation 不重建丢失的元数据、不升级旧声明；对不上即 fatal，由清理 owner 回收。
 - 前台不经过本模块；`tool_policy=None` 的前台语义不因后台而放宽。
+- `native_and_relay` 的工具清单、权限与 work_dir 一律取前台 g045 的那一份，不在后台另写；
+  profile、session、暂存与临时目录仍属本 generation，清理不碰外部 work_dir。
 - 测试：`tests/unit/test_background_execution.py`、`tests/integration/test_background_providers.py`。
 """
 
@@ -19,8 +21,10 @@ from pathlib import Path
 from exocore_runtime.contracts import (
     BackgroundExecutionSpec,
     RuntimeMcpTool,
+    RuntimeToolPolicy,
     background_execution_identity_digest,
     generation_identity_parts,
+    tool_policy_identity_digest,
 )
 from exocore_runtime.errors import ProviderAdapterError
 from exocore_runtime.providers.control import CanonicalControlStore
@@ -42,7 +46,13 @@ class BackgroundPolicy:
 
     @property
     def has_tools(self) -> bool:
-        return self.tools_mode == "relay_only"
+        return self.tools_mode != "none"
+
+    @property
+    def native(self) -> bool:
+        """The provider's foreground g045 tools, permissions and work_dir apply."""
+
+        return self.tools_mode == "native_and_relay"
 
     @property
     def secret_values(self) -> tuple[str, ...]:
@@ -55,7 +65,7 @@ def write_background_policy(root: Path, spec: BackgroundExecutionSpec) -> Backgr
     store.write_canonical(
         BACKGROUND_EXECUTION_NAME, json.dumps({"tools_mode": spec.tools_mode})
     )
-    if spec.tools_mode == "relay_only":
+    if spec.tools_mode != "none":
         store.write_canonical(
             RELAY_AUTH_NAME,
             json.dumps({"relay_url": spec.relay_url, "relay_token": spec.relay_token}),
@@ -79,10 +89,23 @@ def load_background_policy(root: Path) -> BackgroundPolicy:
     return BackgroundPolicy(spec.tools_mode, spec.relay_token)
 
 
+def background_work_dir(
+    policy: BackgroundPolicy | BackgroundExecutionSpec, root: Path, external: Path | None
+) -> Path:
+    """Process cwd; files a native activity writes must outlive its generation."""
+
+    if policy.tools_mode != "native_and_relay":
+        return root / "workspace"
+    if external is None:
+        raise ProviderAdapterError("background_work_dir_unconfigured", fatal_generation=True)
+    return external
+
+
 def require_background_identity(
     generation: GenerationRecord,
     metadata: dict[str, object],
     policy: BackgroundPolicy,
+    tool_policy: RuntimeToolPolicy | None = None,
 ) -> None:
     """Prove the on-disk mode and rules are the ones this row was created with."""
 
@@ -93,6 +116,7 @@ def require_background_identity(
             bootstrap_fingerprint=generation.bootstrap_fingerprint,
             system_instructions_digest=generation.system_instructions_sha256,
             project_rules_digest=rules_digest if isinstance(rules_digest, str) else None,
+            tool_policy_digest=tool_policy_identity_digest(tool_policy),
             background_execution_digest=background_execution_identity_digest(
                 policy.tools_mode
             ),
