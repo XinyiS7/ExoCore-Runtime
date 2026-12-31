@@ -193,6 +193,8 @@ class AgyBackgroundTests(_ProviderCase):
         permissions = self.private_json(root, "antigravity-cli", "settings.json")["permissions"]
         self.assertEqual(permissions["allow"], [])
         self.assertIn("mcp(*)", permissions["deny"])
+        # AGY 1.6.7 warns about this namespace and the sign-in preflight then fails.
+        self.assertFalse([rule for rule in permissions["deny"] if rule.startswith("unsandboxed")])
         self.assertEqual(self.private_json(root, "config", "mcp_config.json"), {"mcpServers": {}})
         self.assertFalse((root / "control" / "relay_auth.json").exists())
 

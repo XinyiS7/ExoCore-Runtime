@@ -3,9 +3,9 @@
 A background agent has no native tool at all. ``tools: []`` together with
 ``excludeDefaultComponents`` is the documented way to opt out of the CLI's
 built-in surface, and the deny list closes every permission namespace behind it.
-Neither frontmatter key has been exercised on a real CLI turn yet (CP0); both
-are confined to ``render_background_agent_markdown`` so the probe result
-changes exactly one function.
+Verified on a real AGY 1.6.7 turn: the PreInvocation mailbox hook still runs and
+``manage_task`` is the one native tool that stays (with an MCP server also
+``list_resources`` / ``read_resource``). MCP images reach the model, audio does not.
 """
 
 from __future__ import annotations
@@ -24,11 +24,12 @@ from exocore_runtime.providers.background import (
 )
 
 
+# AGY 1.6.7 rejects ``unsandboxed(...)`` rules with a stderr warning, and any
+# stderr fails the ``/quota`` sign-in preflight.
 BACKGROUND_NATIVE_DENIES = (
     "read_file(*)",
     "write_file(*)",
     "command(*)",
-    "unsandboxed(*)",
     "read_url(*)",
     "execute_url(*)",
     *CHROME_DEVTOOLS_MCP_DENIES,
